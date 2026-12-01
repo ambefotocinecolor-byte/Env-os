@@ -1,0 +1,417 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Red de seguridad global: denegar todo por defecto
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Primitivas globales ---
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function userDocExists() {
+      return isSignedIn() && exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function currentUserData() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function isActiveUser() {
+      return userDocExists() && currentUserData().activo == true;
+    }
+
+    function isAdmin() {
+      return isActiveUser() && currentUserData().rol == 'admin';
+    }
+
+    function hasOperadorOrAdminRole() {
+      return isActiveUser() && (currentUserData().rol == 'admin' || currentUserData().rol == 'operador');
+    }
+
+    function isNacex() {
+      return isActiveUser() && currentUserData().rol == 'nacex';
+    }
+
+    // --- Validación de UserProfile ---
+    function isValidUserProfile(data, targetUid) {
+      return data.keys().hasAll(['uid', 'usuario', 'email', 'nombre', 'rol', 'activo', 'creadoEn', 'actualizadoEn'])
+        && data.keys().hasOnly(['uid', 'usuario', 'email', 'nombre', 'rol', 'activo', 'creadoEn', 'actualizadoEn'])
+        && data.uid is string && data.uid == targetUid && isValidId(data.uid)
+        && data.usuario is string && data.usuario.size() >= 2 && data.usuario.size() <= 64
+        && data.usuario.matches('^[a-zA-Z0-9._-]+$')
+        && data.email is string && data.email.size() >= 5 && data.email.size() <= 160
+        && data.nombre is string && data.nombre.size() >= 1 && data.nombre.size() <= 120
+        && data.rol is string && data.rol in ['admin', 'operador', 'nacex']
+        && data.activo is bool
+        && data.creadoEn is timestamp
+        && data.actualizadoEn is timestamp;
+    }
+
+    // --- Validación de Destinatario y Pedido ---
+    function isValidDestinatario(dest) {
+      return dest is map
+        && dest.keys().hasAll(['nombre', 'apellidos', 'email', 'telefono', 'direccion', 'codigoPostal', 'ciudad', 'pais'])
+        && dest.keys().hasOnly(['nombre', 'apellidos', 'email', 'telefono', 'direccion', 'codigoPostal', 'ciudad', 'pais'])
+        && dest.nombre is string && dest.nombre.size() <= 120
+        && dest.apellidos is string && dest.apellidos.size() <= 160
+        && dest.email is string && dest.email.size() <= 160
+        && dest.telefono is string && dest.telefono.size() <= 40
+        && dest.direccion is string && dest.direccion.size() <= 240
+        && dest.codigoPostal is string && dest.codigoPostal.size() <= 20
+        && dest.ciudad is string && dest.ciudad.size() <= 120
+        && dest.pais is string && dest.pais.size() >= 2 && dest.pais.size() <= 3;
+    }
+
+    function isValidLineaPedido(linea) {
+      return linea is map
+        && linea.keys().hasAll(['id', 'producto', 'cantidad'])
+        && linea.keys().hasOnly(['id', 'producto', 'cantidad', 'numeroBultoPedido', 'envioId', 'entregado', 'entregadoEn'])
+        && linea.id is string && linea.id.size() >= 1 && linea.id.size() <= 64
+        && linea.producto is string && linea.producto.size() <= 240
+        && linea.cantidad is number && linea.cantidad >= 1
+        && (!('numeroBultoPedido' in linea) || (linea.numeroBultoPedido is int && linea.numeroBultoPedido >= 1))
+        && (!('envioId' in linea) || (linea.envioId is int && linea.envioId > 0))
+        && (!('entregado' in linea) || linea.entregado is bool)
+        && (!('entregadoEn' in linea) || linea.entregadoEn is timestamp);
+    }
+
+    function isValidImputacionEnvio(imp) {
+      return imp is map
+        && imp.keys().hasAll(['envioId', 'envioReferencia', 'persona', 'importe', 'fecha', 'estado', 'bultos'])
+        && imp.keys().hasOnly(['envioId', 'envioReferencia', 'persona', 'importe', 'fecha', 'estado', 'bultos'])
+        && imp.envioId is int && imp.envioId > 0
+        && imp.envioReferencia is string && imp.envioReferencia.size() <= 32
+        && imp.persona is string && imp.persona.size() <= 120
+        && imp.importe is number && imp.importe >= 0
+        && imp.fecha is string && imp.fecha.size() <= 20
+        && imp.estado is string && imp.estado in ['Pendiente', 'Preparado', 'Enviado', 'Entregado', 'Incidencia']
+        && imp.bultos is list && imp.bultos.size() <= 100
+        && (imp.bultos.size() == 0 || imp.bultos[0] is map);
+    }
+
+    function isValidImputacionManual(imp) {
+      return imp is map
+        && imp.keys().hasAll(['id', 'persona', 'importe'])
+        && imp.keys().hasOnly(['id', 'persona', 'importe', 'concepto'])
+        && imp.id is string && imp.id.size() >= 1 && imp.id.size() <= 64
+        && imp.persona is string && imp.persona.size() <= 120
+        && imp.importe is number && imp.importe >= 0
+        && (!('concepto' in imp) || (imp.concepto is string && imp.concepto.size() <= 160));
+    }
+
+    function isValidPedido(data) {
+      return data.keys().hasAll([
+          'id', 'referencia', 'estado', 'notas', 'destinatario',
+          'lineas', 'historialEstados', 'creadoPor', 'creadoEn', 'actualizadoEn'
+        ])
+        && data.keys().hasOnly([
+          'id', 'referencia', 'fecha', 'importeTotal', 'personaEnvio',
+          'imputacionesEnvio', 'imputacionesManuales', 'estado',
+          'transportista', 'numeroSeguimiento', 'notas', 'destinatario',
+          'lineas', 'historialEstados', 'historialTraslados', 'avisosImportacion',
+          'creadoPor', 'creadoEn', 'actualizadoEn'
+        ])
+        && data.id is int && data.id > 0
+        && data.referencia is string && data.referencia.size() >= 1 && data.referencia.size() <= 32 && data.referencia.matches('^[A-Z0-9_\\-]+$')
+        && (!('fecha' in data) || (data.fecha is string && data.fecha.size() <= 20))
+        && (!('importeTotal' in data) || (data.importeTotal is number && data.importeTotal >= 0))
+        && (!('personaEnvio' in data) || (data.personaEnvio is string && data.personaEnvio.size() <= 120))
+        && (!('imputacionesEnvio' in data) || (
+          data.imputacionesEnvio is list && data.imputacionesEnvio.size() <= 50
+          && (data.imputacionesEnvio.size() == 0 || isValidImputacionEnvio(data.imputacionesEnvio[0]))
+        ))
+        && (!('imputacionesManuales' in data) || (
+          data.imputacionesManuales is list && data.imputacionesManuales.size() <= 20
+          && (data.imputacionesManuales.size() == 0 || isValidImputacionManual(data.imputacionesManuales[0]))
+        ))
+        && data.estado is string && data.estado in ['Pendiente', 'Preparado', 'Enviado', 'Entregado', 'Incidencia']
+        && (!('transportista' in data) || (data.transportista is string && data.transportista.size() <= 80))
+        && (!('numeroSeguimiento' in data) || (data.numeroSeguimiento is string && data.numeroSeguimiento.size() <= 100))
+        && data.notas is string && data.notas.size() <= 1000
+        && isValidDestinatario(data.destinatario)
+        && data.lineas is list && data.lineas.size() <= 50
+        && (data.lineas.size() == 0 || isValidLineaPedido(data.lineas[0]))
+        && data.historialEstados is list && data.historialEstados.size() >= 1 && data.historialEstados.size() <= 50
+        && data.historialEstados[0] is map
+        && (!('historialTraslados' in data) || (
+          data.historialTraslados is list && data.historialTraslados.size() <= 50
+          && (data.historialTraslados.size() == 0 || data.historialTraslados[0] is map)
+        ))
+        && (!('avisosImportacion' in data) || (
+          data.avisosImportacion is list && data.avisosImportacion.size() <= 10
+          && (data.avisosImportacion.size() == 0 || data.avisosImportacion[0] is string)
+        ))
+        && data.creadoPor is string && data.creadoPor.size() >= 1 && data.creadoPor.size() <= 128
+        && data.creadoEn is timestamp
+        && data.actualizadoEn is timestamp;
+    }
+
+    // --- Validación de Envio ---
+    function isValidBultoEnvio(bulto) {
+      return bulto is map
+        && bulto.keys().hasAll(['numeroBulto', 'pedidoId', 'pedidoReferencia', 'producto', 'cantidad'])
+        && bulto.keys().hasOnly([
+          'numeroBulto', 'pedidoId', 'pedidoReferencia', 'producto', 'cantidad',
+          'lineaId', 'numeroBultoPedido', 'totalBultosPedido', 'importe', 'personaEnvio',
+          'entregado', 'entregadoEn'
+        ])
+        && bulto.numeroBulto is int && bulto.numeroBulto > 0
+        && bulto.pedidoId is int && bulto.pedidoId > 0
+        && bulto.pedidoReferencia is string && bulto.pedidoReferencia.size() >= 1 && bulto.pedidoReferencia.size() <= 32
+        && bulto.producto is string && bulto.producto.size() <= 240
+        && bulto.cantidad is number && bulto.cantidad >= 1
+        && (!('lineaId' in bulto) || (bulto.lineaId is string && bulto.lineaId.size() <= 64))
+        && (!('numeroBultoPedido' in bulto) || (bulto.numeroBultoPedido is int && bulto.numeroBultoPedido >= 1))
+        && (!('totalBultosPedido' in bulto) || (bulto.totalBultosPedido is int && bulto.totalBultosPedido >= 1))
+        && (!('importe' in bulto) || (bulto.importe is number && bulto.importe >= 0))
+        && (!('personaEnvio' in bulto) || (bulto.personaEnvio is string && bulto.personaEnvio.size() <= 120))
+        && (!('entregado' in bulto) || bulto.entregado is bool)
+        && (!('entregadoEn' in bulto) || bulto.entregadoEn is timestamp);
+    }
+
+    function isValidFaltantePedidoEnvio(faltante) {
+      return faltante is map
+        && faltante.keys().hasAll(['producto', 'envioId'])
+        && faltante.keys().hasOnly(['producto', 'envioId'])
+        && faltante.producto is string && faltante.producto.size() <= 240
+        && (faltante.envioId == null || (faltante.envioId is int && faltante.envioId > 0));
+    }
+
+    function isValidResumenPedidoEnvio(resumen) {
+      return resumen is map
+        && resumen.keys().hasAll(['pedidoId', 'pedidoReferencia', 'total', 'enEsteEnvio', 'faltan', 'faltantes'])
+        && resumen.keys().hasOnly(['pedidoId', 'pedidoReferencia', 'total', 'enEsteEnvio', 'faltan', 'faltantes', 'completo'])
+        && resumen.pedidoId is int && resumen.pedidoId > 0
+        && resumen.pedidoReferencia is string && resumen.pedidoReferencia.size() >= 1 && resumen.pedidoReferencia.size() <= 32
+        && resumen.total is int && resumen.total >= 0
+        && resumen.enEsteEnvio is int && resumen.enEsteEnvio >= 0
+        && resumen.faltan is int && resumen.faltan >= 0
+        && resumen.faltantes is list && resumen.faltantes.size() <= 50
+        && (resumen.faltantes.size() == 0 || isValidFaltantePedidoEnvio(resumen.faltantes[0]))
+        && (!('completo' in resumen) || resumen.completo is bool);
+    }
+
+    function isValidEnvio(data) {
+      return data.keys().hasAll([
+          'id', 'referencia', 'fecha', 'importe', 'personaEnvio',
+          'estado', 'bultos', 'historialEstados', 'creadoPor', 'creadoEn', 'actualizadoEn'
+        ])
+        && data.keys().hasOnly([
+          'id', 'referencia', 'fecha', 'importe', 'personaEnvio',
+          'estado', 'bultos', 'resumenPedidos', 'calcularImporteDesdeBultos',
+          'historialEstados', 'creadoPor', 'creadoEn', 'actualizadoEn'
+        ])
+        && data.id is int && data.id > 0
+        && data.referencia is string && data.referencia.size() >= 1 && data.referencia.size() <= 32 && data.referencia.matches('^[A-Z0-9_\\-]+$')
+        && data.fecha is string && data.fecha.size() >= 8 && data.fecha.size() <= 20
+        && data.importe is number && data.importe >= 0
+        && data.personaEnvio is string && data.personaEnvio.size() <= 120
+        && data.estado is string && data.estado in ['Pendiente', 'Preparado', 'Enviado', 'Entregado', 'Incidencia']
+        && data.bultos is list && data.bultos.size() <= 100
+        && (data.bultos.size() == 0 || isValidBultoEnvio(data.bultos[0]))
+        && (!('resumenPedidos' in data) || (
+          data.resumenPedidos is list && data.resumenPedidos.size() <= 100
+          && (data.resumenPedidos.size() == 0 || isValidResumenPedidoEnvio(data.resumenPedidos[0]))
+        ))
+        && (!('calcularImporteDesdeBultos' in data) || data.calcularImporteDesdeBultos is bool)
+        && data.historialEstados is list && data.historialEstados.size() >= 1 && data.historialEstados.size() <= 50
+        && data.historialEstados[0] is map
+        && data.creadoPor is string && data.creadoPor.size() >= 1 && data.creadoPor.size() <= 128
+        && data.creadoEn is timestamp
+        && data.actualizadoEn is timestamp;
+    }
+
+    // --- Documento centinela único de inicialización (sin PII) ---
+    match /config/bootstrap {
+      allow get: if true;
+      allow list: if false;
+      allow update, delete: if false;
+
+      // Solo se puede crear una única vez en un lote atómico junto al primer admin
+      allow create: if isSignedIn()
+        && !exists(/databases/$(database)/documents/config/bootstrap)
+        && incoming().keys().hasAll(['inicializado', 'creadoEn'])
+        && incoming().keys().hasOnly(['inicializado', 'creadoEn'])
+        && incoming().inicializado == true
+        && incoming().creadoEn == request.time
+        && existsAfter(/databases/$(database)/documents/users/$(request.auth.uid))
+        && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.rol == 'admin'
+        && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.activo == true;
+    }
+
+    // --- Contador correlativo para envíos ---
+    match /config/contadorEnvios {
+      allow get: if isSignedIn() && hasOperadorOrAdminRole();
+      allow list: if false;
+      allow create: if isSignedIn()
+        && hasOperadorOrAdminRole()
+        && incoming().keys().hasAll(['ultimoId', 'actualizadoEn'])
+        && incoming().keys().hasOnly(['ultimoId', 'actualizadoEn'])
+        && incoming().ultimoId is int && incoming().ultimoId >= 1
+        && incoming().actualizadoEn == request.time;
+      allow update: if isSignedIn()
+        && hasOperadorOrAdminRole()
+        && incoming().keys().hasAll(['ultimoId', 'actualizadoEn'])
+        && incoming().keys().hasOnly(['ultimoId', 'actualizadoEn'])
+        && incoming().ultimoId is int
+        && incoming().ultimoId > existing().ultimoId
+        && incoming().actualizadoEn == request.time;
+      allow delete: if false;
+    }
+
+    // --- Colección users/{userId} ---
+    match /users/{userId} {
+      // Un usuario autenticado puede leer su propio perfil; solo un admin puede consultar otros perfiles
+      allow get: if isSignedIn() && isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+
+      // Sin registro público: solo un administrador activo puede crear cuentas,
+      // salvo la creación atómica única del primer administrador si aún no existe /config/bootstrap.
+      allow create: if isSignedIn()
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().creadoEn == request.time
+        && incoming().actualizadoEn == request.time
+        && (
+          isAdmin() || (
+            isOwner(userId)
+            && !exists(/databases/$(database)/documents/config/bootstrap)
+            && existsAfter(/databases/$(database)/documents/config/bootstrap)
+            && incoming().rol == 'admin'
+            && incoming().activo == true
+          )
+        );
+
+      allow update: if isSignedIn()
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().creadoEn == existing().creadoEn
+        && incoming().actualizadoEn == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['nombre', 'rol', 'activo', 'actualizadoEn'])
+        && (userId != request.auth.uid || (incoming().activo == true && incoming().rol == 'admin'))
+        && isAdmin();
+
+      allow delete: if isSignedIn() && isValidId(userId) && userId != request.auth.uid && isAdmin();
+    }
+
+    // --- Colección pedidos/{pedidoId} ---
+    match /pedidos/{pedidoId} {
+      // Operador/Admin pueden leer y listar pedidos; Nacex solo puede hacer get puntual (para transacción de entrega)
+      allow get: if isSignedIn() && isValidId(pedidoId) && (hasOperadorOrAdminRole() || isNacex());
+      allow list: if isSignedIn() && hasOperadorOrAdminRole();
+
+      allow create: if isSignedIn()
+        && isValidId(pedidoId)
+        && isValidPedido(incoming())
+        && incoming().creadoPor == request.auth.uid
+        && incoming().creadoEn == request.time
+        && incoming().actualizadoEn == request.time
+        && hasOperadorOrAdminRole();
+
+      allow update: if isSignedIn()
+        && isValidId(pedidoId)
+        && isValidPedido(incoming())
+        && incoming().id == existing().id
+        && incoming().creadoPor == existing().creadoPor
+        && incoming().creadoEn == existing().creadoEn
+        && incoming().actualizadoEn == request.time
+        && (
+          isAdmin() ||
+          (
+            hasOperadorOrAdminRole()
+            && existing().estado != 'Entregado'
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'referencia', 'fecha', 'importeTotal', 'personaEnvio',
+              'imputacionesEnvio', 'imputacionesManuales', 'estado',
+              'transportista', 'numeroSeguimiento', 'notas', 'destinatario',
+              'lineas', 'historialEstados', 'historialTraslados', 'avisosImportacion', 'actualizadoEn'
+            ])
+          ) ||
+          (
+            isNacex()
+            && existing().estado != 'Entregado'
+            && (incoming().estado == 'Entregado' || incoming().estado == existing().estado)
+            && incoming().historialEstados.size() >= existing().historialEstados.size()
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'estado', 'historialEstados', 'lineas', 'actualizadoEn'
+            ])
+          )
+        );
+
+      allow delete: if isSignedIn() && isValidId(pedidoId) && isAdmin();
+    }
+
+    // --- Colección envios/{envioId} ---
+    match /envios/{envioId} {
+      // Operador/Admin pueden consultar todos; Nacex solo puede leer envíos con estado 'Enviado'
+      allow get: if isSignedIn() && isValidId(envioId) && (
+        hasOperadorOrAdminRole() ||
+        (isNacex() && existing().estado == 'Enviado')
+      );
+      allow list: if isSignedIn() && (
+        hasOperadorOrAdminRole() ||
+        (isNacex() && existing().estado == 'Enviado')
+      );
+
+      allow create: if isSignedIn()
+        && isValidId(envioId)
+        && isValidEnvio(incoming())
+        && incoming().creadoPor == request.auth.uid
+        && incoming().creadoEn == request.time
+        && incoming().actualizadoEn == request.time
+        && hasOperadorOrAdminRole();
+
+      allow update: if isSignedIn()
+        && isValidId(envioId)
+        && isValidEnvio(incoming())
+        && incoming().id == existing().id
+        && incoming().creadoPor == existing().creadoPor
+        && incoming().creadoEn == existing().creadoEn
+        && incoming().actualizadoEn == request.time
+        && (
+          isAdmin() ||
+          (
+            hasOperadorOrAdminRole()
+            && existing().estado != 'Entregado'
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'referencia', 'fecha', 'importe', 'personaEnvio',
+              'estado', 'bultos', 'resumenPedidos', 'calcularImporteDesdeBultos', 'historialEstados', 'actualizadoEn'
+            ])
+          ) ||
+          (
+            isNacex()
+            && existing().estado == 'Enviado'
+            && incoming().estado in ['Enviado', 'Entregado']
+            && incoming().bultos.size() == existing().bultos.size()
+            && incoming().historialEstados.size() >= existing().historialEstados.size()
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'estado', 'historialEstados', 'bultos', 'resumenPedidos', 'actualizadoEn'
+            ])
+          )
+        );
+
+      allow delete: if isSignedIn() && isValidId(envioId) && isAdmin();
+    }
+  }
+}

@@ -1,0 +1,315 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Perfil de usuario interno de la plataforma logística con rol asignado (admin, operador o nacex).",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID de Firebase Auth del usuario."
+        },
+        "usuario": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9._-]+$",
+          "description": "Nombre de usuario corto usado en el login."
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "minLength": 5,
+          "maxLength": 160,
+          "description": "Correo ficticio interno (usuario@envios.local)."
+        },
+        "nombre": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Nombre visible del trabajador."
+        },
+        "rol": {
+          "type": "string",
+          "enum": ["admin", "operador", "nacex"],
+          "description": "Rol de acceso en el sistema."
+        },
+        "activo": {
+          "type": "boolean",
+          "description": "Indica si la cuenta tiene acceso habilitado."
+        },
+        "creadoEn": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Marca temporal del servidor al crear el usuario."
+        },
+        "actualizadoEn": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Marca temporal del servidor en la última actualización."
+        }
+      },
+      "required": ["uid", "usuario", "email", "nombre", "rol", "activo", "creadoEn", "actualizadoEn"]
+    },
+    "Pedido": {
+      "title": "Pedido",
+      "description": "Pedido de envío de material fotográfico y de vídeo con destinatario y líneas.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "number",
+          "description": "Identificador numérico único del pedido."
+        },
+        "referencia": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32,
+          "pattern": "^[A-Z0-9_\\-]+$",
+          "description": "Referencia única del pedido (habitualmente 9 letras mayúsculas)."
+        },
+        "fecha": {
+          "type": "string",
+          "maxLength": 20,
+          "description": "Fecha del pedido en formato YYYY-MM-DD."
+        },
+        "importeTotal": {
+          "type": "number",
+          "description": "Importe total en euros."
+        },
+        "personaEnvio": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Persona o personas responsables de preparar el envío."
+        },
+        "imputacionesEnvio": {
+          "type": "array",
+          "description": "Lista denormalizada de imputaciones procedentes de envíos (máx. 50)."
+        },
+        "imputacionesManuales": {
+          "type": "array",
+          "description": "Lista de imputaciones manuales de importe y persona añadidas al pedido (máx. 20)."
+        },
+        "estado": {
+          "type": "string",
+          "enum": ["Pendiente", "Preparado", "Enviado", "Entregado", "Incidencia"],
+          "description": "Estado actual del envío."
+        },
+        "transportista": {
+          "type": "string",
+          "maxLength": 80,
+          "description": "Empresa transportista asignada."
+        },
+        "numeroSeguimiento": {
+          "type": "string",
+          "maxLength": 100,
+          "description": "Código de seguimiento del transportista."
+        },
+        "notas": {
+          "type": "string",
+          "maxLength": 1000,
+          "description": "Observaciones internas o de entrega."
+        },
+        "destinatario": {
+          "type": "object",
+          "description": "Datos de envío del destinatario."
+        },
+        "lineas": {
+          "type": "array",
+          "description": "Lista acotada de líneas de producto del pedido (máx. 50), con numeroBultoPedido (1..M), envioId, entregado (bool) y entregadoEn (timestamp) opcionales."
+        },
+        "historialEstados": {
+          "type": "array",
+          "description": "Historial acotado de transiciones de estado (máx. 50)."
+        },
+        "historialTraslados": {
+          "type": "array",
+          "description": "Historial acotado de traslados de productos entre pedidos (máx. 50)."
+        },
+        "avisosImportacion": {
+          "type": "array",
+          "description": "Avisos detectados durante importación Excel/CSV (máx. 10)."
+        },
+        "creadoPor": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "UID del usuario que creó el pedido."
+        },
+        "creadoEn": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Timestamp del servidor de creación."
+        },
+        "actualizadoEn": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Timestamp del servidor de última actualización."
+        }
+      },
+      "required": [
+        "id",
+        "referencia",
+        "estado",
+        "notas",
+        "destinatario",
+        "lineas",
+        "historialEstados",
+        "creadoPor",
+        "creadoEn",
+        "actualizadoEn"
+      ]
+    },
+    "BootstrapConfig": {
+      "title": "BootstrapConfig",
+      "description": "Documento centinela único que sella la creación del primer administrador del sistema.",
+      "type": "object",
+      "properties": {
+        "inicializado": {
+          "type": "boolean",
+          "description": "Indica que el primer administrador ya fue creado."
+        },
+        "creadoEn": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Timestamp del servidor cuando se inicializó el sistema."
+        }
+      },
+      "required": ["inicializado", "creadoEn"]
+    },
+    "ContadorEnvios": {
+      "title": "ContadorEnvios",
+      "description": "Contador correlativo para asignar IDs únicos a los envíos generados.",
+      "type": "object",
+      "properties": {
+        "ultimoId": {
+          "type": "number",
+          "description": "Último ID numérico asignado a un envío."
+        },
+        "actualizadoEn": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Timestamp del servidor de la última actualización."
+        }
+      },
+      "required": ["ultimoId", "actualizadoEn"]
+    },
+    "Envio": {
+      "title": "Envio",
+      "description": "Envío agrupado compuesto por bultos procedentes de uno o varios pedidos.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "number",
+          "description": "Identificador numérico correlativo del envío."
+        },
+        "referencia": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32,
+          "pattern": "^[A-Z0-9_\\-]+$",
+          "description": "Referencia única del envío."
+        },
+        "fecha": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 20,
+          "description": "Fecha del envío en formato YYYY-MM-DD."
+        },
+        "importe": {
+          "type": "number",
+          "description": "Importe del envío en euros (>= 0)."
+        },
+        "personaEnvio": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Persona responsable del envío."
+        },
+        "estado": {
+          "type": "string",
+          "enum": ["Pendiente", "Preparado", "Enviado", "Entregado", "Incidencia"],
+          "description": "Estado actual del envío."
+        },
+        "bultos": {
+          "type": "array",
+          "description": "Lista acotada de bultos del envío (máx. 100), con numeroBultoPedido, totalBultosPedido, importe, personaEnvio, entregado (bool) y entregadoEn (timestamp) opcionales."
+        },
+        "resumenPedidos": {
+          "type": "array",
+          "description": "Resumen desnormalizado de pedidos incluidos, bultos faltantes en otros envíos sin entregar o sin preparar y estado completo opcional (máx. 100), para lectura directa de Nacex sin consultar pedidos."
+        },
+        "calcularImporteDesdeBultos": {
+          "type": "boolean",
+          "description": "Indica si el importe total del envío se calcula como suma de los importes de sus bultos."
+        },
+        "historialEstados": {
+          "type": "array",
+          "description": "Historial acotado de estados del envío (máx. 50), con nota opcional (ej. entrega incompleta)."
+        },
+        "creadoPor": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "UID del usuario que creó el envío."
+        },
+        "creadoEn": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Timestamp del servidor de creación."
+        },
+        "actualizadoEn": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Timestamp del servidor de última actualización."
+        }
+      },
+      "required": [
+        "id",
+        "referencia",
+        "fecha",
+        "importe",
+        "personaEnvio",
+        "estado",
+        "bultos",
+        "historialEstados",
+        "creadoPor",
+        "creadoEn",
+        "actualizadoEn"
+      ]
+    }
+  },
+  "firestore": {
+    "/config/bootstrap": {
+      "schema": {
+        "$ref": "#/entities/BootstrapConfig"
+      },
+      "description": "Documento único de bloqueo tras la creación del primer administrador."
+    },
+    "/config/contadorEnvios": {
+      "schema": {
+        "$ref": "#/entities/ContadorEnvios"
+      },
+      "description": "Contador correlativo para generar IDs de envíos."
+    },
+    "/users/{userId}": {
+      "schema": {
+        "$ref": "#/entities/UserProfile"
+      },
+      "description": "Documentos de usuarios internos y sus roles (admin, operador o nacex)."
+    },
+    "/pedidos/{pedidoId}": {
+      "schema": {
+        "$ref": "#/entities/Pedido"
+      },
+      "description": "Pedidos de envío gestionados por administradores y operadores autenticados."
+    },
+    "/envios/{envioId}": {
+      "schema": {
+        "$ref": "#/entities/Envio"
+      },
+      "description": "Envíos compuestos por bultos de pedidos, accesibles solo a administradores y operadores."
+    }
+  }
+}

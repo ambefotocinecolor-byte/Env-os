@@ -1,0 +1,1686 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  AlertTriangle,
+  ArrowDown,
+  ArrowLeft,
+  ArrowUp,
+  ArrowUpDown,
+  Calendar,
+  CheckCircle2,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  Edit3,
+  FileDown,
+  FileSpreadsheet,
+  Loader2,
+  Package,
+  Plus,
+  Printer,
+  Save,
+  Search,
+  SlidersHorizontal,
+  Trash2,
+  Truck,
+  X,
+} from 'lucide-react';
+import { EstadoBadge } from '../components/EstadoBadge';
+import { EstadoVacio } from '../components/EstadoVacio';
+import { ModalConfirmacion } from '../components/ModalConfirmacion';
+import { ModalEtiquetasBultos } from '../components/ModalEtiquetasBultos';
+import { useAuth } from '../context/AuthContext';
+import { obtenerFechaLocalHoy, usePedidos } from '../context/PedidosContext';
+import {
+  calcularImportesPorBulto,
+  calcularSumaBultosEnvio,
+  esEnvioEntregadoParcialmente,
+  esEnvioIncompleto,
+  formatearImporteEUR,
+  obtenerPersonaEfectivaBulto,
+  obtenerPersonasUnicasEnvio,
+  obtenerResumenesIncompletosEnvio,
+  redondearImporte,
+  tieneImportePropioBulto,
+} from '../services/sincronizacion';
+import { BultoEnvio, ESTADOS_ENVIO, Envio, EstadoEnvio } from '../types/pedido';
+import { exportarEnviosExcel } from '../utils/excel';
+import { formatearFechaHoraHistorial } from '../utils/fechas';
+import { generarReporteEnviosPDF } from '../utils/pdf';
+
+type ColumnaOrdenEnvio =
+  | 'id'
+  | 'referencia'
+  | 'fecha'
+  | 'personaEnvio'
+  | 'importe'
+  | 'bultos'
+  | 'estado';
+
+const ESTILOS_KPI_ESTADO: Record<
+  EstadoEnvio,
+  { bordeActivo: string; bgActivo: string; texto: string }
+> = {
+  Pendiente: {
+    bordeActivo: 'border-slate-500 ring-1 ring-slate-500/30',
+    bgActivo: 'bg-slate-100/80 dark:bg-slate-800/80',
+    texto: 'text-slate-700 dark:text-slate-200',
+  },
+  Preparado: {
+    bordeActivo: 'border-blue-500 ring-1 ring-blue-500/30',
+    bgActivo: 'bg-blue-50/80 dark:bg-blue-950/50',
+    texto: 'text-blue-700 dark:text-blue-300',
+  },
+  Enviado: {
+    bordeActivo: 'border-violet-500 ring-1 ring-violet-500/30',
+    bgActivo: 'bg-violet-50/80 dark:bg-violet-950/50',
+    texto: 'text-violet-700 dark:text-violet-300',
+  },
+  Entregado: {
+    bordeActivo: 'border-emerald-500 ring-1 ring-emerald-500/30',
+    bgActivo: 'bg-emerald-50/80 dark:bg-emerald-950/50',
+    texto: 'text-emerald-700 dark:text-emerald-300',
+  },
+  Incidencia: {
+    bordeActivo: 'border-red-500 ring-1 ring-red-500/30',
+    bgActivo: 'bg-red-50/80 dark:bg-red-950/50',
+    texto: 'text-red-700 dark:text-red-300',
+  },
+};
+
+export const EnviosView: React.FC = () => {
+  const { userProfile } = useAuth();
+  const {
+    pedidos,
+    envios,
+    cargandoEnvios,
+    envioSeleccionadoId,
+    setEnvioSeleccionadoId,
+    abrirDetallePedido,
+    iniciarAnadirBultosAEnvio,
+    actualizarEnvio,
+    quitarBultoDeEnvio,
+    cambiarEstadoMasivoEnvios,
+    eliminarEnvio,
+    setVista,
+    agregarToast,
+  } = usePedidos();
+
+  const esAdmin = userProfile?.rol === 'admin';
+
+  // Filtros de lista
+  const [busqueda, setBusqueda] = useState('');
+  const [filtroEstado, setFiltroEstado] = useState<EstadoEnvio | 'Todos'>('Todos');
+  const [fechaDesde, setFechaDesde] = useState('');
+  const [fechaHasta, setFechaHasta] = useState('');
+  const [ordenCol, setOrdenCol] = useState<ColumnaOrdenEnvio>('id');
+  const [ordenDir, setOrdenDir] = useState<'asc' | 'desc'>('desc');
+  const [pagina, setPagina] = useState(1);
+  const [porPagina, setPorPagina] = useState(10);
+  const [seleccionados, setSeleccionados] = useState<Set<number>>(new Set());
+  const [expandidos, setExpandidos] = useState<Set<number>>(new Set());
+  const [estadoMasivo, setEstadoMasivo] = useState<EstadoEnvio>('Enviado');
+  const [etiquetasEnvios, setEtiquetasEnvios] = useState<Envio[] | null>(null);
+
+  // Estado de edición cuando hay un envío seleccionado
+  const envioActual = useMemo(
+    () =>
+      envioSeleccionadoId !== null
+        ? envios.find((e) => e.id === envioSeleccionadoId) || null
+        : null,
+    [envios, envioSeleccionadoId]
+  );
+
+  const [formRef, setFormRef] = useState('');
+  const [formPersona, setFormPersona] = useState('');
+  const [formImporte, setFormImporte] = useState('');
+  const [formCalcularDesdeBultos, setFormCalcularDesdeBultos] = useState(false);
+  const [formFecha, setFormFecha] = useState('');
+  const [formEstado, setFormEstado] = useState<EstadoEnvio>('Pendiente');
+  const [formBultos, setFormBultos] = useState<BultoEnvio[]>([]);
+  const [bultosPersonalizadosAbiertos, setBultosPersonalizadosAbiertos] = useState<Set<number>>(
+    new Set()
+  );
+  const [guardandoDetalle, setGuardandoDetalle] = useState(false);
+  const [confirmarEliminarEnvio, setConfirmarEliminarEnvio] = useState(false);
+  const [bultoAQuitar, setBultoAQuitar] = useState<BultoEnvio | null>(null);
+  const [quitandoBulto, setQuitandoBulto] = useState(false);
+
+  useEffect(() => {
+    setBultosPersonalizadosAbiertos(new Set());
+  }, [envioSeleccionadoId]);
+
+  useEffect(() => {
+    if (!envioActual) return;
+    setFormRef(envioActual.referencia || '');
+    setFormPersona(envioActual.personaEnvio || '');
+    setFormImporte(String(envioActual.importe ?? 0));
+    setFormCalcularDesdeBultos(Boolean(envioActual.calcularImporteDesdeBultos));
+    setFormFecha(envioActual.fecha || obtenerFechaLocalHoy());
+    setFormEstado(envioActual.estado || 'Pendiente');
+    setFormBultos((envioActual.bultos || []).map((b) => ({ ...b })));
+  }, [envioActual]);
+
+  const sumaFormBultos = useMemo(() => calcularSumaBultosEnvio(formBultos), [formBultos]);
+
+  const importesFormPorBulto = useMemo(() => {
+    const total = formCalcularDesdeBultos
+      ? sumaFormBultos
+      : formImporte.trim() === ''
+        ? 0
+        : redondearImporte(Number(formImporte) || 0);
+    return calcularImportesPorBulto({
+      importe: total,
+      bultos: formBultos,
+      calcularImporteDesdeBultos: formCalcularDesdeBultos,
+    });
+  }, [formBultos, formCalcularDesdeBultos, sumaFormBultos, formImporte]);
+
+  const pedidosPorId = useMemo(
+    () => new Map(pedidos.map((p) => [p.id, p])),
+    [pedidos]
+  );
+
+  // KPIs globales sobre todos los envíos
+  const kpis = useMemo(() => {
+    const conteoPorEstado: Record<EstadoEnvio, number> = {
+      Pendiente: 0,
+      Preparado: 0,
+      Enviado: 0,
+      Entregado: 0,
+      Incidencia: 0,
+    };
+    let totalBultos = 0;
+    let totalUnidades = 0;
+    for (const e of envios) {
+      if (e.estado in conteoPorEstado) {
+        conteoPorEstado[e.estado]++;
+      }
+      totalBultos += e.bultos?.length || 0;
+      totalUnidades += (e.bultos || []).reduce((acc, b) => acc + (b.cantidad || 0), 0);
+    }
+    return { conteoPorEstado, totalBultos, totalUnidades };
+  }, [envios]);
+
+  // Filtrado y ordenación de envíos
+  const enviosFiltrados = useMemo(() => {
+    const q = busqueda.trim().toLowerCase();
+    return envios.filter((e) => {
+      if (filtroEstado !== 'Todos' && e.estado !== filtroEstado) return false;
+      if (fechaDesde && (e.fecha || '') < fechaDesde) return false;
+      if (fechaHasta && (e.fecha || '') > fechaHasta) return false;
+
+      if (q) {
+        const matchId = String(e.id).includes(q);
+        const matchRef = (e.referencia || '').toLowerCase().includes(q);
+        const matchPersona =
+          (e.personaEnvio || '').toLowerCase().includes(q) ||
+          obtenerPersonasUnicasEnvio(e).some((p) => p.toLowerCase().includes(q));
+        const matchBultos = (e.bultos || []).some(
+          (b) =>
+            String(b.pedidoId).includes(q) ||
+            (b.pedidoReferencia || '').toLowerCase().includes(q) ||
+            (b.producto || '').toLowerCase().includes(q) ||
+            (b.personaEnvio || '').toLowerCase().includes(q)
+        );
+        if (!matchId && !matchRef && !matchPersona && !matchBultos) return false;
+      }
+      return true;
+    });
+  }, [envios, busqueda, filtroEstado, fechaDesde, fechaHasta]);
+
+  const enviosOrdenados = useMemo(() => {
+    const copia = [...enviosFiltrados];
+    copia.sort((a, b) => {
+      let cmp = 0;
+      switch (ordenCol) {
+        case 'id':
+          cmp = a.id - b.id;
+          break;
+        case 'referencia':
+          cmp = (a.referencia || '').localeCompare(b.referencia || '');
+          break;
+        case 'fecha':
+          cmp = (a.fecha || '').localeCompare(b.fecha || '');
+          break;
+        case 'personaEnvio':
+          cmp = obtenerPersonasUnicasEnvio(a)
+            .join(', ')
+            .localeCompare(obtenerPersonasUnicasEnvio(b).join(', '), 'es');
+          break;
+        case 'importe':
+          cmp = (a.importe || 0) - (b.importe || 0);
+          break;
+        case 'bultos':
+          cmp = (a.bultos?.length || 0) - (b.bultos?.length || 0);
+          break;
+        case 'estado':
+          cmp = (a.estado || '').localeCompare(b.estado || '', 'es');
+          break;
+      }
+      return ordenDir === 'asc' ? cmp : -cmp;
+    });
+    return copia;
+  }, [enviosFiltrados, ordenCol, ordenDir]);
+
+  const totalPaginas = Math.max(1, Math.ceil(enviosOrdenados.length / porPagina));
+  const paginaSegura = Math.min(pagina, totalPaginas);
+  const enviosPagina = enviosOrdenados.slice(
+    (paginaSegura - 1) * porPagina,
+    paginaSegura * porPagina
+  );
+
+  const toggleOrden = (col: ColumnaOrdenEnvio) => {
+    if (ordenCol === col) {
+      setOrdenDir((prev) => (prev === 'asc' ? 'desc' : 'asc'));
+    } else {
+      setOrdenCol(col);
+      setOrdenDir('asc');
+    }
+    setPagina(1);
+  };
+
+  const renderIconoOrden = (col: ColumnaOrdenEnvio) => {
+    if (ordenCol !== col) {
+      return <ArrowUpDown className="h-3.5 w-3.5 text-slate-400" aria-hidden="true" />;
+    }
+    return ordenDir === 'asc' ? (
+      <ArrowUp className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" aria-hidden="true" />
+    ) : (
+      <ArrowDown className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" aria-hidden="true" />
+    );
+  };
+
+  const todosPaginaSeleccionados =
+    enviosPagina.length > 0 && enviosPagina.every((e) => seleccionados.has(e.id));
+
+  const toggleSeleccionarTodosPagina = () => {
+    setSeleccionados((prev) => {
+      const next = new Set(prev);
+      if (todosPaginaSeleccionados) {
+        enviosPagina.forEach((e) => next.delete(e.id));
+      } else {
+        enviosPagina.forEach((e) => next.add(e.id));
+      }
+      return next;
+    });
+  };
+
+  const toggleSeleccion = (id: number) => {
+    setSeleccionados((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const toggleExpandir = (id: number) => {
+    setExpandidos((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const limpiarFiltros = () => {
+    setBusqueda('');
+    setFiltroEstado('Todos');
+    setFechaDesde('');
+    setFechaHasta('');
+    setPagina(1);
+  };
+
+  const hayFiltrosActivos =
+    busqueda !== '' || filtroEstado !== 'Todos' || fechaDesde !== '' || fechaHasta !== '';
+
+  const subtituloExportacion = useMemo(() => {
+    const partes: string[] = [];
+    if (busqueda.trim()) partes.push(`Búsqueda: "${busqueda.trim()}"`);
+    if (filtroEstado !== 'Todos') partes.push(`Estado: ${filtroEstado}`);
+    if (fechaDesde) partes.push(`Desde: ${fechaDesde}`);
+    if (fechaHasta) partes.push(`Hasta: ${fechaHasta}`);
+    return partes.length > 0
+      ? `Filtros: ${partes.join(' · ')}`
+      : 'Sin filtros activos (todos los envíos)';
+  }, [busqueda, filtroEstado, fechaDesde, fechaHasta]);
+
+  // =====================================================================
+  // SUBVISTA: DETALLE Y EDICIÓN DE UN ENVÍO
+  // =====================================================================
+  if (envioSeleccionadoId !== null) {
+    if (!envioActual) {
+      return (
+        <div className="mx-auto max-w-2xl rounded-xl border border-slate-200 bg-white p-8 text-center dark:border-slate-800 dark:bg-slate-900">
+          <p className="text-sm text-slate-600 dark:text-slate-400">
+            No se encontró el envío #{envioSeleccionadoId}.
+          </p>
+          <button
+            type="button"
+            onClick={() => setEnvioSeleccionadoId(null)}
+            className="mt-4 rounded-lg bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700"
+          >
+            Volver a envíos
+          </button>
+        </div>
+      );
+    }
+
+    const soloLecturaOperador = !esAdmin && envioActual.estado === 'Entregado';
+
+    const togglePersonalizarBultoDetalle = (numeroBulto: number) => {
+      setBultosPersonalizadosAbiertos((prev) => {
+        const next = new Set(prev);
+        if (next.has(numeroBulto)) next.delete(numeroBulto);
+        else next.add(numeroBulto);
+        return next;
+      });
+    };
+
+    const actualizarImporteBultoDetalle = (numeroBulto: number, valor: string) => {
+      setFormBultos((prev) =>
+        prev.map((b) => {
+          if (b.numeroBulto !== numeroBulto) return b;
+          if (valor.trim() === '') {
+            const copia = { ...b };
+            delete copia.importe;
+            return copia;
+          }
+          const num = Number(valor);
+          return {
+            ...b,
+            importe: Number.isNaN(num) || num < 0 ? 0 : redondearImporte(num),
+          };
+        })
+      );
+    };
+
+    const actualizarPersonaBultoDetalle = (numeroBulto: number, valor: string) => {
+      setFormBultos((prev) =>
+        prev.map((b) => {
+          if (b.numeroBulto !== numeroBulto) return b;
+          if (!valor.trim()) {
+            const copia = { ...b };
+            delete copia.personaEnvio;
+            return copia;
+          }
+          return {
+            ...b,
+            personaEnvio: valor,
+          };
+        })
+      );
+    };
+
+    const ejecutarGuardadoDetalle = async () => {
+      if (soloLecturaOperador || guardandoDetalle) return;
+      let impFinal = sumaFormBultos;
+      if (!formCalcularDesdeBultos) {
+        const imp = formImporte.trim() === '' ? 0 : Number(formImporte);
+        if (Number.isNaN(imp) || imp < 0) {
+          agregarToast({
+            tipo: 'error',
+            titulo: 'Importe no válido',
+            descripcion: 'El importe debe ser un número mayor o igual que 0.',
+          });
+          return;
+        }
+        impFinal = redondearImporte(imp);
+      }
+
+      setGuardandoDetalle(true);
+      try {
+        await actualizarEnvio({
+          ...envioActual,
+          referencia: formRef.trim().toUpperCase(),
+          personaEnvio: formPersona.trim(),
+          importe: impFinal,
+          calcularImporteDesdeBultos: formCalcularDesdeBultos,
+          fecha: formFecha.trim() || obtenerFechaLocalHoy(),
+          estado: formEstado,
+          bultos: formBultos.map((b) => ({
+            ...b,
+            ...(b.personaEnvio?.trim() ? { personaEnvio: b.personaEnvio.trim().slice(0, 120) } : {}),
+          })),
+        });
+      } catch {
+        // El error ya fue mostrado en toast por actualizarEnvio
+      } finally {
+        setGuardandoDetalle(false);
+      }
+    };
+
+    const handleGuardarDetalle = async (e: React.FormEvent) => {
+      e.preventDefault();
+      await ejecutarGuardadoDetalle();
+    };
+
+    const confirmarQuitarBulto = async () => {
+      if (!bultoAQuitar || quitandoBulto) return;
+      setQuitandoBulto(true);
+      try {
+        await quitarBultoDeEnvio(envioActual.id, bultoAQuitar.numeroBulto);
+        setBultoAQuitar(null);
+      } catch {
+        // El error ya fue mostrado en toast por quitarBultoDeEnvio
+      } finally {
+        setQuitandoBulto(false);
+      }
+    };
+
+    return (
+      <div className="mx-auto w-full max-w-4xl space-y-6">
+        {/* Cabecera */}
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              onClick={() => setEnvioSeleccionadoId(null)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+            >
+              <ArrowLeft className="h-4 w-4" aria-hidden="true" />
+              <span>Volver a envíos</span>
+            </button>
+
+            <div>
+              <div className="flex flex-wrap items-center gap-2.5">
+                <h2 className="text-lg font-bold text-slate-900 dark:text-slate-100">
+                  Envío #{envioActual.id}
+                </h2>
+                <EstadoBadge estado={envioActual.estado} compacto />
+                {esEnvioEntregadoParcialmente(envioActual) && (
+                  <span className="inline-flex items-center gap-1 rounded-md border border-orange-300 bg-orange-50 px-2.5 py-0.5 text-xs font-bold text-orange-800 dark:border-orange-800/80 dark:bg-orange-950/60 dark:text-orange-300">
+                    <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                    <span>Entregado parcialmente</span>
+                  </span>
+                )}
+              </div>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Referencia{' '}
+                <span className="font-mono font-bold text-red-700 dark:text-red-400">
+                  {envioActual.referencia}
+                </span>{' '}
+                · {envioActual.bultos?.length || 0}{' '}
+                {(envioActual.bultos?.length || 0) === 1 ? 'bulto' : 'bultos'}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={(envioActual.bultos?.length || 0) === 0}
+              onClick={() => setEtiquetasEnvios([envioActual])}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+            >
+              <Printer className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Imprimir etiquetas de bultos</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                generarReporteEnviosPDF(
+                  [envioActual],
+                  `FotoCine Envíos — Envío #${envioActual.id} (${envioActual.referencia})`,
+                  `Estado: ${envioActual.estado} · Fecha: ${envioActual.fecha}`
+                );
+                agregarToast({
+                  tipo: 'exito',
+                  titulo: `PDF del envío #${envioActual.id} descargado`,
+                });
+              }}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+            >
+              <FileDown className="h-3.5 w-3.5 text-red-600 dark:text-red-400" aria-hidden="true" />
+              <span>Descargar PDF</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                exportarEnviosExcel([envioActual]);
+                agregarToast({
+                  tipo: 'exito',
+                  titulo: `Excel del envío #${envioActual.id} descargado`,
+                });
+              }}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+            >
+              <FileSpreadsheet
+                className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400"
+                aria-hidden="true"
+              />
+              <span>Excel</span>
+            </button>
+          </div>
+        </div>
+
+        {soloLecturaOperador && (
+          <div className="rounded-xl border border-blue-200 bg-blue-50 px-4 py-3 text-xs text-blue-900 dark:border-blue-900 dark:bg-blue-950/50 dark:text-blue-200">
+            Este envío ya está en estado <strong>Entregado</strong>. Los operadores pueden
+            consultarlo e imprimir sus etiquetas o PDF, pero solo un administrador puede modificarlo o
+            eliminarlo.
+          </div>
+        )}
+
+        {/* Formulario de datos del envío */}
+        <form
+          onSubmit={handleGuardarDetalle}
+          noValidate
+          className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900"
+        >
+          <div className="mb-4 flex items-center justify-between gap-3">
+            <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+              Datos del envío
+            </h3>
+            <div className="flex flex-wrap items-center gap-3">
+              {!soloLecturaOperador && (
+                <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-medium text-slate-700 dark:text-slate-300">
+                  <input
+                    type="checkbox"
+                    checked={formCalcularDesdeBultos}
+                    onChange={(e) => setFormCalcularDesdeBultos(e.target.checked)}
+                    className="h-4 w-4 rounded border-slate-300 text-red-600 focus:ring-red-500"
+                  />
+                  <span>Calcular como suma de bultos</span>
+                </label>
+              )}
+              {!soloLecturaOperador && (
+                <button
+                  type="submit"
+                  disabled={guardandoDetalle}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
+                >
+                  {guardandoDetalle ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                  ) : (
+                    <Save className="h-3.5 w-3.5" aria-hidden="true" />
+                  )}
+                  <span>{guardandoDetalle ? 'Guardando...' : 'Guardar cambios'}</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <div>
+              <label
+                htmlFor="det-envio-ref"
+                className="block text-xs font-bold text-red-700 dark:text-red-400"
+              >
+                Referencia del envío
+              </label>
+              <input
+                id="det-envio-ref"
+                type="text"
+                maxLength={32}
+                disabled={soloLecturaOperador}
+                value={formRef}
+                onChange={(e) =>
+                  setFormRef(e.target.value.toUpperCase().replace(/[^A-Z0-9_-]/g, ''))
+                }
+                className="mt-1 w-full rounded-lg border border-red-300 bg-white px-3 py-2 font-mono text-sm font-bold tracking-wider text-red-700 uppercase focus:border-red-500 focus:outline-none disabled:opacity-60 dark:border-red-800/80 dark:bg-slate-800 dark:text-red-400"
+              />
+            </div>
+
+            <div>
+              <label
+                htmlFor="det-envio-persona"
+                className="block text-xs font-bold text-red-700 dark:text-red-400"
+              >
+                Persona de envío
+              </label>
+              <input
+                id="det-envio-persona"
+                type="text"
+                maxLength={120}
+                disabled={soloLecturaOperador}
+                value={formPersona}
+                onChange={(e) => setFormPersona(e.target.value)}
+                className="mt-1 w-full rounded-lg border border-red-300 bg-white px-3 py-2 text-sm font-bold text-red-700 focus:border-red-500 focus:outline-none disabled:opacity-60 dark:border-red-800/80 dark:bg-slate-800 dark:text-red-400"
+              />
+            </div>
+          </div>
+
+          <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-3">
+            <div>
+              <label
+                htmlFor="det-envio-importe"
+                className="block text-xs font-bold text-red-700 dark:text-red-400"
+              >
+                Importe (€)
+              </label>
+              <input
+                id="det-envio-importe"
+                type="number"
+                step="0.01"
+                min="0"
+                disabled={soloLecturaOperador || formCalcularDesdeBultos}
+                value={formCalcularDesdeBultos ? sumaFormBultos.toFixed(2) : formImporte}
+                onChange={(e) => setFormImporte(e.target.value)}
+                className="mt-1 w-full rounded-lg border border-red-300 bg-white px-3 py-2 font-mono text-sm font-bold text-red-700 tabular-nums focus:border-red-500 focus:outline-none disabled:bg-slate-100 disabled:opacity-75 dark:border-red-800/80 dark:bg-slate-800 dark:text-red-400 dark:disabled:bg-slate-800/60"
+              />
+              {formCalcularDesdeBultos && (
+                <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                  Suma automática de los importes por bulto.
+                </p>
+              )}
+            </div>
+
+            <div>
+              <div className="flex items-center justify-between">
+                <label
+                  htmlFor="det-envio-fecha"
+                  className="block text-xs font-bold text-red-700 dark:text-red-400"
+                >
+                  Fecha
+                </label>
+                {!soloLecturaOperador && (
+                  <button
+                    type="button"
+                    onClick={() => setFormFecha(obtenerFechaLocalHoy())}
+                    className="text-xs font-medium text-blue-600 hover:underline dark:text-blue-400"
+                  >
+                    Fecha de hoy
+                  </button>
+                )}
+              </div>
+              <input
+                id="det-envio-fecha"
+                type="date"
+                disabled={soloLecturaOperador}
+                value={formFecha}
+                onChange={(e) => setFormFecha(e.target.value)}
+                className="mt-1 w-full rounded-lg border border-red-300 bg-white px-3 py-2 text-sm font-bold text-red-700 focus:border-red-500 focus:outline-none disabled:opacity-60 dark:border-red-800/80 dark:bg-slate-800 dark:text-red-400"
+              />
+            </div>
+
+            <div>
+              <label
+                htmlFor="det-envio-estado"
+                className="block text-xs font-bold text-red-700 dark:text-red-400"
+              >
+                Estado del envío
+              </label>
+              <select
+                id="det-envio-estado"
+                disabled={soloLecturaOperador}
+                value={formEstado}
+                onChange={(e) => setFormEstado(e.target.value as EstadoEnvio)}
+                className="mt-1 w-full rounded-lg border border-red-300 bg-white px-3 py-2 text-sm font-bold text-red-700 focus:border-red-500 focus:outline-none disabled:opacity-60 dark:border-red-800/80 dark:bg-slate-800 dark:text-red-400"
+              >
+                {ESTADOS_ENVIO.map((est) => (
+                  <option key={est} value={est}>
+                    {est}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+        </form>
+
+        {/* Bultos incluidos */}
+        <section className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h3 className="flex items-center gap-2 text-base font-semibold text-slate-900 dark:text-slate-100">
+                <Package className="h-4 w-4 text-slate-500" aria-hidden="true" />
+                <span>Bultos incluidos ({formBultos.length})</span>
+              </h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Cada bulto conserva su pedido de origen y puede personalizar importe o persona
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {!soloLecturaOperador && (
+                <button
+                  type="button"
+                  disabled={guardandoDetalle}
+                  onClick={() => void ejecutarGuardadoDetalle()}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-3 py-2 text-xs font-semibold text-blue-700 hover:bg-blue-100 disabled:opacity-50 dark:border-blue-800 dark:bg-blue-950/60 dark:text-blue-300 dark:hover:bg-blue-900/60"
+                >
+                  <Save className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Guardar bultos y envío</span>
+                </button>
+              )}
+              {!soloLecturaOperador && (
+                <button
+                  type="button"
+                  onClick={() => iniciarAnadirBultosAEnvio(envioActual.id)}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-2 text-xs font-semibold text-white hover:bg-slate-800 dark:bg-blue-600 dark:hover:bg-blue-700"
+                >
+                  <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Añadir más bultos desde Listado de pedidos</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          {esEnvioIncompleto(envioActual) && (
+            <div
+              role="alert"
+              className="mb-4 rounded-xl border border-orange-300 bg-orange-50 p-3.5 text-xs text-orange-950 dark:border-orange-800/80 dark:bg-orange-950/50 dark:text-orange-200"
+            >
+              <div className="flex items-center gap-2 font-bold text-orange-800 dark:text-orange-300">
+                <AlertTriangle className="h-4 w-4 shrink-0" aria-hidden="true" />
+                <span>Este envío contiene pedidos incompletos</span>
+              </div>
+              <ul className="mt-2 space-y-1.5 pl-6">
+                {obtenerResumenesIncompletosEnvio(envioActual).map((res) => (
+                  <li key={res.pedidoId}>
+                    <span className="font-mono font-bold">
+                      Pedido #{res.pedidoId} ({res.pedidoReferencia})
+                    </span>
+                    : lleva {res.enEsteEnvio} de {res.total} bultos (falta{res.faltan === 1 ? '' : 'n'}{' '}
+                    {res.faltan}).
+                    {res.faltantes.length > 0 && (
+                      <ul className="mt-0.5 list-disc space-y-0.5 pl-4 text-[11px] text-orange-900 dark:text-orange-300">
+                        {res.faltantes.map((f, fIdx) => (
+                          <li key={fIdx}>
+                            Falta: <span className="font-medium">{f.producto}</span> (
+                            {f.envioId ? `va en el envío #${f.envioId}` : 'aún sin preparar'})
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+
+          {formBultos.length === 0 ? (
+            <div className="rounded-xl border border-dashed border-slate-300 bg-slate-50 p-6 text-center text-xs text-slate-500 dark:border-slate-700 dark:bg-slate-800/40 dark:text-slate-400">
+              Este envío no tiene ningún bulto asignado actualmente.
+            </div>
+          ) : (
+            <ul className="divide-y divide-slate-200 rounded-xl border border-slate-200 dark:divide-slate-800 dark:border-slate-800">
+              {formBultos.map((bulto) => {
+                const pedidoOrigen = pedidosPorId.get(bulto.pedidoId);
+                const pedidoBloqueadoOperador =
+                  !esAdmin && pedidoOrigen?.estado === 'Entregado';
+                const puedeQuitar = !soloLecturaOperador && !pedidoBloqueadoOperador;
+                const abiertoPersonalizar = bultosPersonalizadosAbiertos.has(bulto.numeroBulto);
+                const personaEfectiva = obtenerPersonaEfectivaBulto(bulto, {
+                  personaEnvio: formPersona,
+                });
+                const importeEfectivo = importesFormPorBulto.get(bulto.numeroBulto) ?? 0;
+                const tienePersonalizado =
+                  tieneImportePropioBulto(bulto) || Boolean(bulto.personaEnvio?.trim());
+
+                return (
+                  <li
+                    key={`${bulto.numeroBulto}-${bulto.pedidoId}-${bulto.producto}`}
+                    className="px-4 py-3 text-xs"
+                  >
+                    <div className="flex flex-wrap items-start justify-between gap-3">
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="inline-flex items-center rounded bg-slate-900 px-2 py-0.5 font-mono text-[11px] font-bold text-white dark:bg-slate-700">
+                            Bulto {bulto.numeroBulto} de {formBultos.length}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => abrirDetallePedido(bulto.pedidoId)}
+                            className="font-mono font-bold text-blue-600 hover:underline dark:text-blue-400"
+                          >
+                            Pedido #{bulto.pedidoId}
+                          </button>
+                          <span className="font-mono text-slate-500 dark:text-slate-400">
+                            ({bulto.pedidoReferencia})
+                          </span>
+                          {bulto.numeroBultoPedido && bulto.totalBultosPedido && (
+                            <span className="inline-flex items-center rounded border border-amber-300 bg-amber-50 px-2 py-0.5 font-mono text-[11px] font-semibold text-amber-900 dark:border-amber-800/80 dark:bg-amber-950/50 dark:text-amber-200">
+                              Bulto {bulto.numeroBultoPedido} de {bulto.totalBultosPedido} del pedido
+                            </span>
+                          )}
+                          {bulto.entregado === true && (
+                            <span className="inline-flex items-center gap-1 rounded bg-emerald-50 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300">
+                              <CheckCircle2 className="h-3 w-3 shrink-0" aria-hidden="true" />
+                              <span>
+                                Entregado
+                                {bulto.entregadoEn
+                                  ? ` · ${formatearFechaHoraHistorial(bulto.entregadoEn)}`
+                                  : ''}
+                              </span>
+                            </span>
+                          )}
+                          {tienePersonalizado && (
+                            <span className="rounded bg-red-50 px-1.5 py-0.5 text-[10px] font-semibold text-red-700 dark:bg-red-950/60 dark:text-red-300">
+                              Personalizado
+                            </span>
+                          )}
+                        </div>
+                        <p className="mt-1 text-sm font-medium text-slate-900 dark:text-slate-100">
+                          {bulto.producto}
+                        </p>
+                        <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-500 dark:text-slate-400">
+                          <span>
+                            Persona:{' '}
+                            <strong className="font-bold text-red-700 dark:text-red-400">
+                              {personaEfectiva || '—'}
+                            </strong>
+                          </span>
+                          <span>
+                            Importe:{' '}
+                            <strong className="font-mono font-bold text-red-700 tabular-nums dark:text-red-400">
+                              {formatearImporteEUR(importeEfectivo)}
+                            </strong>
+                          </span>
+                          {!soloLecturaOperador && (
+                            <button
+                              type="button"
+                              onClick={() => togglePersonalizarBultoDetalle(bulto.numeroBulto)}
+                              aria-expanded={abiertoPersonalizar}
+                              className="inline-flex items-center gap-1 font-medium text-blue-600 hover:underline dark:text-blue-400"
+                            >
+                              <SlidersHorizontal className="h-3 w-3" aria-hidden="true" />
+                              <span>Personalizar este bulto</span>
+                              {abiertoPersonalizar ? (
+                                <ChevronDown className="h-3 w-3" aria-hidden="true" />
+                              ) : (
+                                <ChevronRight className="h-3 w-3" aria-hidden="true" />
+                              )}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="flex shrink-0 items-center gap-3">
+                        <span className="rounded-md bg-slate-100 px-2.5 py-1 font-mono font-bold text-slate-800 tabular-nums dark:bg-slate-800 dark:text-slate-200">
+                          {bulto.cantidad} ud{bulto.cantidad === 1 ? '' : 's'}.
+                        </span>
+                        {!soloLecturaOperador && (
+                          <button
+                            type="button"
+                            disabled={!puedeQuitar}
+                            onClick={() => setBultoAQuitar(bulto)}
+                            title={
+                              pedidoBloqueadoOperador
+                                ? 'El pedido origen está Entregado (solo admin)'
+                                : 'Quitar bulto y devolver producto libre a su pedido'
+                            }
+                            className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-red-600 hover:bg-red-50 disabled:cursor-not-allowed disabled:opacity-40 dark:border-slate-700 dark:bg-slate-800 dark:text-red-400 dark:hover:bg-red-950/40"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>Quitar bulto</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {abiertoPersonalizar && !soloLecturaOperador && (
+                      <div className="mt-3 grid grid-cols-1 gap-3 rounded-lg border border-slate-200 bg-slate-50/70 p-3 sm:grid-cols-2 dark:border-slate-700 dark:bg-slate-800/50">
+                        <div>
+                          <label
+                            htmlFor={`det-bulto-imp-${bulto.numeroBulto}`}
+                            className="block text-[11px] font-bold text-red-700 dark:text-red-400"
+                          >
+                            Importe propio (€)
+                          </label>
+                          <input
+                            id={`det-bulto-imp-${bulto.numeroBulto}`}
+                            type="number"
+                            step="0.01"
+                            min="0"
+                            value={tieneImportePropioBulto(bulto) ? bulto.importe : ''}
+                            onChange={(e) =>
+                              actualizarImporteBultoDetalle(bulto.numeroBulto, e.target.value)
+                            }
+                            placeholder="Heredar del envío"
+                            className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs font-semibold text-slate-900 tabular-nums placeholder:font-normal placeholder:text-slate-400 focus:border-red-500 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+                          />
+                        </div>
+                        <div>
+                          <label
+                            htmlFor={`det-bulto-per-${bulto.numeroBulto}`}
+                            className="block text-[11px] font-bold text-red-700 dark:text-red-400"
+                          >
+                            Persona propia
+                          </label>
+                          <input
+                            id={`det-bulto-per-${bulto.numeroBulto}`}
+                            type="text"
+                            maxLength={120}
+                            value={bulto.personaEnvio || ''}
+                            onChange={(e) =>
+                              actualizarPersonaBultoDetalle(bulto.numeroBulto, e.target.value)
+                            }
+                            placeholder={
+                              formPersona.trim()
+                                ? `Hereda: ${formPersona.trim()}`
+                                : 'Heredar del envío'
+                            }
+                            className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-900 placeholder:font-normal placeholder:text-slate-400 focus:border-red-500 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+                          />
+                        </div>
+                      </div>
+                    )}
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </section>
+
+        {/* Historial de estados */}
+        <section className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+          <h3 className="mb-3 text-base font-semibold text-slate-900 dark:text-slate-100">
+            Historial de estados del envío
+          </h3>
+          <ol className="space-y-2.5 border-l border-slate-200 pl-4 dark:border-slate-700">
+            {(envioActual.historialEstados || []).map((item, idx) => (
+              <li key={idx} className="text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <EstadoBadge estado={item.estado} compacto />
+                  <span className="font-mono text-slate-500 tabular-nums dark:text-slate-400">
+                    {formatearFechaHoraHistorial(item.fecha)}
+                  </span>
+                </div>
+                {item.usuario && (
+                  <p className="mt-1 font-medium text-slate-600 dark:text-slate-300">
+                    Usuario: {item.usuario}
+                  </p>
+                )}
+                {item.nota && (
+                  <p className="mt-1 font-medium text-orange-700 dark:text-orange-400">
+                    {item.nota}
+                  </p>
+                )}
+              </li>
+            ))}
+          </ol>
+        </section>
+
+        {esAdmin && (
+          <div className="flex justify-end">
+            <button
+              type="button"
+              onClick={() => setConfirmarEliminarEnvio(true)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-red-200 bg-white px-3 py-2 text-xs font-medium text-red-600 hover:bg-red-50 dark:border-red-900/60 dark:bg-slate-900 dark:text-red-400 dark:hover:bg-red-950/40"
+            >
+              <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Eliminar envío</span>
+            </button>
+          </div>
+        )}
+
+        <ModalEtiquetasBultos
+          envios={etiquetasEnvios}
+          onCerrar={() => setEtiquetasEnvios(null)}
+        />
+
+        <ModalConfirmacion
+          abierto={bultoAQuitar !== null}
+          titulo={
+            bultoAQuitar
+              ? `¿Quitar Bulto ${bultoAQuitar.numeroBulto} del envío #${envioActual.id}?`
+              : ''
+          }
+          mensaje={
+            bultoAQuitar
+              ? `El producto "${bultoAQuitar.producto}" (Pedido #${bultoAQuitar.pedidoId}) quedará libre en su pedido de origen para poder asignarlo a otro envío.`
+              : ''
+          }
+          textoConfirmar={quitandoBulto ? 'Quitando...' : 'Quitar bulto'}
+          variante="aviso"
+          onConfirmar={() => void confirmarQuitarBulto()}
+          onCancelar={() => {
+            if (!quitandoBulto) setBultoAQuitar(null);
+          }}
+        />
+
+        <ModalConfirmacion
+          abierto={confirmarEliminarEnvio}
+          titulo={`¿Eliminar envío #${envioActual.id}?`}
+          mensaje="Se eliminará el envío y todos sus productos quedarán libres en sus pedidos de origen. Esta acción no se puede deshacer."
+          textoConfirmar="Eliminar envío"
+          variante="peligro"
+          onConfirmar={() => {
+            setConfirmarEliminarEnvio(false);
+            void eliminarEnvio(envioActual.id);
+          }}
+          onCancelar={() => setConfirmarEliminarEnvio(false)}
+        />
+      </div>
+    );
+  }
+
+  // =====================================================================
+  // VISTA PRINCIPAL: LISTADO DE ENVÍOS
+  // =====================================================================
+  return (
+    <div className="space-y-4">
+      {/* KPIs clicables por estado + bultos totales */}
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
+        {ESTADOS_ENVIO.map((est) => {
+          const activo = filtroEstado === est;
+          const estilo = ESTILOS_KPI_ESTADO[est];
+          return (
+            <button
+              key={est}
+              type="button"
+              onClick={() => {
+                setFiltroEstado((prev) => (prev === est ? 'Todos' : est));
+                setPagina(1);
+              }}
+              className={`rounded-xl border p-3.5 text-left transition-all hover:shadow-xs ${
+                activo
+                  ? `${estilo.bordeActivo} ${estilo.bgActivo}`
+                  : 'border-slate-200 bg-white hover:border-slate-300 dark:border-slate-800 dark:bg-slate-900 dark:hover:border-slate-700'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <EstadoBadge estado={est} compacto />
+              </div>
+              <p className={`mt-2.5 font-mono text-2xl font-bold tabular-nums ${estilo.texto}`}>
+                {kpis.conteoPorEstado[est]}
+              </p>
+            </button>
+          );
+        })}
+
+        <div className="rounded-xl border border-slate-200 bg-white p-3.5 dark:border-slate-800 dark:bg-slate-900">
+          <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-500 dark:text-slate-400">
+            <Package className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>Total bultos</span>
+          </div>
+          <p className="mt-2.5 font-mono text-2xl font-bold text-slate-900 tabular-nums dark:text-slate-100">
+            {kpis.totalBultos}
+          </p>
+          <p className="text-[11px] text-slate-500 tabular-nums dark:text-slate-400">
+            {kpis.totalUnidades} ud{kpis.totalUnidades === 1 ? '' : 's'}. en {envios.length} envíos
+          </p>
+        </div>
+      </div>
+
+      {/* Barra de búsqueda, filtros y acciones */}
+      <div className="rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
+        <div className="grid grid-cols-1 gap-3 md:grid-cols-12">
+          <div className="relative md:col-span-5">
+            <label htmlFor="buscador-envios" className="sr-only">
+              Buscar envíos
+            </label>
+            <Search
+              className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-slate-400"
+              aria-hidden="true"
+            />
+            <input
+              id="buscador-envios"
+              type="search"
+              value={busqueda}
+              onChange={(e) => {
+                setBusqueda(e.target.value);
+                setPagina(1);
+              }}
+              placeholder="Buscar por ID/ref envío, pedido, persona o producto..."
+              className="w-full rounded-lg border border-slate-200 bg-slate-50 py-2 pr-3 pl-9 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-500 focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:placeholder:text-slate-500 dark:focus:bg-slate-900"
+            />
+          </div>
+
+          <div className="md:col-span-3">
+            <label htmlFor="filtro-estado-envios" className="sr-only">
+              Filtrar por estado
+            </label>
+            <select
+              id="filtro-estado-envios"
+              value={filtroEstado}
+              onChange={(e) => {
+                setFiltroEstado(e.target.value as EstadoEnvio | 'Todos');
+                setPagina(1);
+              }}
+              className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-700 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+            >
+              <option value="Todos">Todos los estados</option>
+              {ESTADOS_ENVIO.map((est) => (
+                <option key={est} value={est}>
+                  {est}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="flex items-center gap-2 md:col-span-2">
+            <Calendar className="h-4 w-4 shrink-0 text-slate-400" aria-hidden="true" />
+            <input
+              type="date"
+              aria-label="Fecha desde"
+              title="Fecha desde"
+              value={fechaDesde}
+              onChange={(e) => {
+                setFechaDesde(e.target.value);
+                setPagina(1);
+              }}
+              className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-xs text-slate-700 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+            />
+          </div>
+
+          <div className="flex items-center gap-2 md:col-span-2">
+            <span className="text-xs text-slate-400">a</span>
+            <input
+              type="date"
+              aria-label="Fecha hasta"
+              title="Fecha hasta"
+              value={fechaHasta}
+              onChange={(e) => {
+                setFechaHasta(e.target.value);
+                setPagina(1);
+              }}
+              className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-xs text-slate-700 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+            />
+          </div>
+        </div>
+
+        <div className="mt-3 flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 pt-3 dark:border-slate-800">
+          <div className="flex flex-wrap items-center gap-3">
+            {hayFiltrosActivos && (
+              <button
+                type="button"
+                onClick={limpiarFiltros}
+                className="inline-flex items-center gap-1 text-xs font-medium text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200"
+              >
+                <X className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Limpiar filtros</span>
+              </button>
+            )}
+            <p className="text-xs text-slate-500 tabular-nums dark:text-slate-400">
+              Mostrando <strong className="text-slate-800 dark:text-slate-200">{enviosOrdenados.length}</strong> de{' '}
+              {envios.length} envíos
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={enviosOrdenados.length === 0}
+              onClick={() => setEtiquetasEnvios(enviosOrdenados)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-40 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+            >
+              <Printer className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" aria-hidden="true" />
+              <span>Imprimir etiquetas</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={enviosOrdenados.length === 0}
+              onClick={() => {
+                generarReporteEnviosPDF(
+                  enviosOrdenados,
+                  'FotoCine Envíos — Reporte de Envíos y Bultos',
+                  subtituloExportacion
+                );
+                agregarToast({
+                  tipo: 'exito',
+                  titulo: 'Reporte PDF de envíos generado',
+                  descripcion: `${enviosOrdenados.length} envío${enviosOrdenados.length === 1 ? '' : 's'} exportado${enviosOrdenados.length === 1 ? '' : 's'}`,
+                });
+              }}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-40 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+            >
+              <FileDown className="h-3.5 w-3.5 text-red-600 dark:text-red-400" aria-hidden="true" />
+              <span>Descargar PDF</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={enviosOrdenados.length === 0}
+              onClick={() => {
+                exportarEnviosExcel(enviosOrdenados);
+                agregarToast({
+                  tipo: 'exito',
+                  titulo: 'Excel de bultos descargado',
+                  descripcion: `${enviosOrdenados.length} envío${enviosOrdenados.length === 1 ? '' : 's'} exportado${enviosOrdenados.length === 1 ? '' : 's'} (1 fila por bulto)`,
+                });
+              }}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-40 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+            >
+              <FileSpreadsheet
+                className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400"
+                aria-hidden="true"
+              />
+              <span>Exportar Excel</span>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* Barra de acción masiva */}
+      {seleccionados.size > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-blue-200 bg-blue-50 px-4 py-3 dark:border-blue-900 dark:bg-blue-950/40">
+          <div className="flex items-center gap-2 text-sm font-medium text-blue-900 dark:text-blue-200">
+            <span className="tabular-nums">{seleccionados.size}</span>
+            <span>
+              envío{seleccionados.size === 1 ? '' : 's'} seleccionado
+              {seleccionados.size === 1 ? '' : 's'}
+            </span>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <label
+              htmlFor="select-estado-masivo-envios"
+              className="text-xs text-blue-800 dark:text-blue-300"
+            >
+              Cambiar estado a:
+            </label>
+            <select
+              id="select-estado-masivo-envios"
+              value={estadoMasivo}
+              onChange={(e) => setEstadoMasivo(e.target.value as EstadoEnvio)}
+              className="rounded-lg border border-blue-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-800 focus:outline-none dark:border-blue-800 dark:bg-slate-900 dark:text-slate-100"
+            >
+              {ESTADOS_ENVIO.map((est) => (
+                <option key={est} value={est}>
+                  {est}
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              onClick={() => {
+                void cambiarEstadoMasivoEnvios(Array.from(seleccionados), estadoMasivo);
+                setSeleccionados(new Set());
+              }}
+              className="rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-700"
+            >
+              Aplicar
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                const elegidos = envios.filter((e) => seleccionados.has(e.id));
+                setEtiquetasEnvios(elegidos);
+              }}
+              className="inline-flex items-center gap-1 rounded-lg border border-blue-300 bg-white px-3 py-1.5 text-xs font-medium text-blue-800 hover:bg-blue-100 dark:border-blue-800 dark:bg-slate-900 dark:text-blue-200 dark:hover:bg-blue-950"
+            >
+              <Printer className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Etiquetas</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setSeleccionados(new Set())}
+              className="rounded-lg px-2.5 py-1.5 text-xs font-medium text-blue-700 hover:bg-blue-100 dark:text-blue-300 dark:hover:bg-blue-900/50"
+            >
+              Deseleccionar
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Tabla principal o estado vacío */}
+      {cargandoEnvios ? (
+        <div className="flex items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white py-14 text-sm text-slate-500 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-400">
+          <Loader2 className="h-5 w-5 animate-spin" aria-hidden="true" />
+          <span>Cargando envíos...</span>
+        </div>
+      ) : enviosOrdenados.length === 0 ? (
+        <EstadoVacio
+          titulo={
+            envios.length === 0
+              ? 'Todavía no hay ningún envío creado'
+              : 'No hay envíos que coincidan con los filtros'
+          }
+          descripcion={
+            envios.length === 0
+              ? 'Ve al Listado de pedidos, expande uno o varios pedidos, marca los productos que salen y pulsa "Generar envío".'
+              : 'Prueba a cambiar los criterios de búsqueda o restablece los filtros activos.'
+          }
+          textoAccion={hayFiltrosActivos ? 'Limpiar filtros' : 'Ir a Listado de pedidos'}
+          onAccion={hayFiltrosActivos ? limpiarFiltros : () => setVista('pedidos')}
+        />
+      ) : (
+        <div className="overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
+          <div className="overflow-x-auto">
+            <table className="min-w-full divide-y divide-slate-200 text-left text-sm dark:divide-slate-800">
+              <thead className="bg-slate-50 text-xs font-semibold text-slate-600 dark:bg-slate-800/60 dark:text-slate-300">
+                <tr>
+                  <th scope="col" className="w-10 px-3 py-3">
+                    <input
+                      type="checkbox"
+                      aria-label="Seleccionar todos los envíos de esta página"
+                      checked={todosPaginaSeleccionados}
+                      onChange={toggleSeleccionarTodosPagina}
+                      className="h-4 w-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+                    />
+                  </th>
+                  <th scope="col" className="w-9 px-1 py-3">
+                    <span className="sr-only">Expandir</span>
+                  </th>
+                  <th scope="col" className="px-3 py-3">
+                    <button
+                      type="button"
+                      onClick={() => toggleOrden('id')}
+                      className="inline-flex items-center gap-1 whitespace-nowrap hover:text-slate-900 dark:hover:text-white"
+                    >
+                      <span>ID</span>
+                      {renderIconoOrden('id')}
+                    </button>
+                  </th>
+                  <th scope="col" className="px-3 py-3">
+                    <button
+                      type="button"
+                      onClick={() => toggleOrden('referencia')}
+                      className="inline-flex items-center gap-1 font-bold text-red-700 whitespace-nowrap dark:text-red-400"
+                    >
+                      <span>Referencia</span>
+                      {renderIconoOrden('referencia')}
+                    </button>
+                  </th>
+                  <th scope="col" className="px-3 py-3">
+                    <button
+                      type="button"
+                      onClick={() => toggleOrden('fecha')}
+                      className="inline-flex items-center gap-1 whitespace-nowrap hover:text-slate-900 dark:hover:text-white"
+                    >
+                      <span>Fecha</span>
+                      {renderIconoOrden('fecha')}
+                    </button>
+                  </th>
+                  <th scope="col" className="px-3 py-3">
+                    <button
+                      type="button"
+                      onClick={() => toggleOrden('personaEnvio')}
+                      className="inline-flex items-center gap-1 font-bold text-red-700 whitespace-nowrap dark:text-red-400"
+                    >
+                      <span>Persona de envío</span>
+                      {renderIconoOrden('personaEnvio')}
+                    </button>
+                  </th>
+                  <th scope="col" className="px-3 py-3 text-right">
+                    <button
+                      type="button"
+                      onClick={() => toggleOrden('importe')}
+                      className="inline-flex items-center justify-end gap-1 font-bold text-red-700 whitespace-nowrap dark:text-red-400"
+                    >
+                      <span>Importe</span>
+                      {renderIconoOrden('importe')}
+                    </button>
+                  </th>
+                  <th scope="col" className="px-3 py-3 text-right">
+                    <button
+                      type="button"
+                      onClick={() => toggleOrden('bultos')}
+                      className="inline-flex items-center justify-end gap-1 whitespace-nowrap hover:text-slate-900 dark:hover:text-white"
+                    >
+                      <span>Nº de bultos</span>
+                      {renderIconoOrden('bultos')}
+                    </button>
+                  </th>
+                  <th scope="col" className="px-3 py-3">
+                    <button
+                      type="button"
+                      onClick={() => toggleOrden('estado')}
+                      className="inline-flex items-center gap-1 font-bold text-red-700 whitespace-nowrap dark:text-red-400"
+                    >
+                      <span>Estado</span>
+                      {renderIconoOrden('estado')}
+                    </button>
+                  </th>
+                  <th scope="col" className="px-3 py-3 text-right">
+                    Acciones
+                  </th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                {enviosPagina.map((envio) => {
+                  const estaSeleccionado = seleccionados.has(envio.id);
+                  const estaExpandido = expandidos.has(envio.id);
+                  const numBultos = envio.bultos?.length || 0;
+                  const personasUnicasTexto = obtenerPersonasUnicasEnvio(envio).join(', ') || '—';
+                  const importesBulto = calcularImportesPorBulto(envio);
+
+                  return (
+                    <React.Fragment key={envio.id}>
+                      <tr
+                        className={`transition-colors hover:bg-slate-50/80 dark:hover:bg-slate-800/40 ${
+                          estaSeleccionado ? 'bg-blue-50/50 dark:bg-blue-950/20' : ''
+                        }`}
+                      >
+                        <td className="px-3 py-3">
+                          <input
+                            type="checkbox"
+                            aria-label={`Seleccionar envío ${envio.id}`}
+                            checked={estaSeleccionado}
+                            onChange={() => toggleSeleccion(envio.id)}
+                            className="h-4 w-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+                          />
+                        </td>
+                        <td className="px-1 py-3">
+                          <button
+                            type="button"
+                            onClick={() => toggleExpandir(envio.id)}
+                            aria-expanded={estaExpandido}
+                            aria-label={
+                              estaExpandido
+                                ? `Ocultar bultos del envío ${envio.id}`
+                                : `Ver bultos del envío ${envio.id}`
+                            }
+                            className="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                          >
+                            {estaExpandido ? (
+                              <ChevronDown className="h-4 w-4" />
+                            ) : (
+                              <ChevronRight className="h-4 w-4" />
+                            )}
+                          </button>
+                        </td>
+                        <td className="px-3 py-3 font-mono text-xs font-semibold text-slate-900 tabular-nums whitespace-nowrap dark:text-slate-100">
+                          #{envio.id}
+                        </td>
+                        <td className="px-3 py-3 font-mono text-xs font-bold text-red-700 whitespace-nowrap dark:text-red-400">
+                          {envio.referencia}
+                        </td>
+                        <td className="px-3 py-3 font-mono text-xs text-slate-600 tabular-nums whitespace-nowrap dark:text-slate-300">
+                          {envio.fecha || '—'}
+                        </td>
+                        <td className="px-3 py-3 text-xs font-bold text-red-700 whitespace-nowrap dark:text-red-400">
+                          {personasUnicasTexto}
+                        </td>
+                        <td className="px-3 py-3 text-right font-mono text-xs font-bold text-red-700 tabular-nums whitespace-nowrap dark:text-red-400">
+                          {formatearImporteEUR(envio.importe ?? 0)}
+                        </td>
+                        <td className="px-3 py-3 text-right whitespace-nowrap">
+                          <span className="inline-flex items-center gap-1 rounded-md bg-slate-100 px-2 py-0.5 font-mono text-xs font-bold text-slate-800 tabular-nums dark:bg-slate-800 dark:text-slate-200">
+                            <Truck className="h-3 w-3 text-slate-500" aria-hidden="true" />
+                            {numBultos}
+                          </span>
+                        </td>
+                        <td className="px-3 py-3">
+                          <div className="flex flex-col items-start gap-1">
+                            <div className="inline-block rounded-lg border border-red-200/80 p-0.5 dark:border-red-900/60">
+                              <EstadoBadge estado={envio.estado} compacto />
+                            </div>
+                            {esEnvioEntregadoParcialmente(envio) && (
+                              <span className="inline-flex items-center gap-1 rounded-md border border-orange-300 bg-orange-50 px-2 py-0.5 text-[10px] font-bold text-orange-800 dark:border-orange-800/80 dark:bg-orange-950/60 dark:text-orange-300">
+                                <AlertTriangle className="h-3 w-3 shrink-0" aria-hidden="true" />
+                                <span>Entregado parcialmente</span>
+                              </span>
+                            )}
+                          </div>
+                        </td>
+                        <td className="px-3 py-3 text-right whitespace-nowrap">
+                          <div className="inline-flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              disabled={numBultos === 0}
+                              onClick={() => setEtiquetasEnvios([envio])}
+                              title="Imprimir etiquetas de bultos"
+                              className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+                            >
+                              <Printer className="h-3.5 w-3.5" aria-hidden="true" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setEnvioSeleccionadoId(envio.id)}
+                              className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+                            >
+                              <Edit3 className="h-3.5 w-3.5" aria-hidden="true" />
+                              <span>Ver / Editar</span>
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+
+                      {/* Fila expandida: lista de bultos con pedido, persona e importe efectivos */}
+                      {estaExpandido && (
+                        <tr className="bg-slate-50/70 dark:bg-slate-800/30">
+                          <td colSpan={10} className="px-6 py-4">
+                            <p className="mb-2 text-xs font-semibold text-slate-500 dark:text-slate-400">
+                              Bultos del envío #{envio.id} ({numBultos})
+                            </p>
+                            {numBultos === 0 ? (
+                              <p className="text-xs text-slate-500 dark:text-slate-400">
+                                Este envío no tiene bultos asignados.
+                              </p>
+                            ) : (
+                              <ul className="divide-y divide-slate-200/70 rounded-lg border border-slate-200 bg-white dark:divide-slate-800 dark:border-slate-800 dark:bg-slate-900">
+                                {envio.bultos.map((b) => {
+                                  const personaBulto = obtenerPersonaEfectivaBulto(b, envio);
+                                  const importeBulto = importesBulto.get(b.numeroBulto) ?? 0;
+
+                                  return (
+                                    <li
+                                      key={`${b.numeroBulto}-${b.pedidoId}-${b.producto}`}
+                                      className="flex flex-wrap items-center justify-between gap-3 px-3.5 py-2.5 text-xs"
+                                    >
+                                      <div className="flex flex-wrap items-center gap-2.5">
+                                        <span className="rounded bg-slate-900 px-2 py-0.5 font-mono text-[11px] font-bold text-white dark:bg-slate-700">
+                                          Bulto {b.numeroBulto}
+                                        </span>
+                                        <button
+                                          type="button"
+                                          onClick={() => abrirDetallePedido(b.pedidoId)}
+                                          className="font-mono font-bold text-blue-600 hover:underline dark:text-blue-400"
+                                        >
+                                          Pedido #{b.pedidoId}
+                                        </button>
+                                        <span className="font-mono text-slate-500 dark:text-slate-400">
+                                          ({b.pedidoReferencia})
+                                        </span>
+                                        {b.numeroBultoPedido && b.totalBultosPedido && (
+                                          <span className="rounded border border-amber-300 bg-amber-50 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-900 dark:border-amber-800/80 dark:bg-amber-950/50 dark:text-amber-200">
+                                            Bulto {b.numeroBultoPedido} de {b.totalBultosPedido}
+                                          </span>
+                                        )}
+                                        {b.entregado === true && (
+                                          <span className="inline-flex items-center gap-1 rounded bg-emerald-50 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300">
+                                            <CheckCircle2 className="h-3 w-3 shrink-0" aria-hidden="true" />
+                                            <span>Entregado</span>
+                                          </span>
+                                        )}
+                                        <span className="font-medium text-slate-800 dark:text-slate-200">
+                                          {b.producto}
+                                        </span>
+                                      </div>
+
+                                      <div className="flex flex-wrap items-center gap-3">
+                                        <span className="rounded bg-slate-100 px-2 py-0.5 text-[11px] font-semibold text-red-700 dark:bg-slate-800 dark:text-red-400">
+                                          {personaBulto || 'Sin persona'}
+                                        </span>
+                                        <span className="font-mono font-bold text-red-700 tabular-nums dark:text-red-400">
+                                          {formatearImporteEUR(importeBulto)}
+                                        </span>
+                                        <span className="font-mono font-semibold text-slate-700 tabular-nums dark:text-slate-300">
+                                          {b.cantidad} ud{b.cantidad === 1 ? '' : 's'}.
+                                        </span>
+                                      </div>
+                                    </li>
+                                  );
+                                })}
+                              </ul>
+                            )}
+
+                            {esEnvioIncompleto(envio) && (
+                              <div className="mt-2.5 rounded-lg border border-orange-300 bg-orange-50 px-3.5 py-2.5 text-xs text-orange-950 dark:border-orange-800/80 dark:bg-orange-950/50 dark:text-orange-200">
+                                <p className="flex items-center gap-1.5 font-bold text-orange-800 dark:text-orange-300">
+                                  <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                                  <span>Pedidos incompletos en este envío:</span>
+                                </p>
+                                <ul className="mt-1 space-y-1 pl-5">
+                                  {obtenerResumenesIncompletosEnvio(envio).map((res) => (
+                                    <li key={res.pedidoId}>
+                                      <span className="font-mono font-bold">
+                                        Pedido #{res.pedidoId} ({res.pedidoReferencia})
+                                      </span>{' '}
+                                      ({res.enEsteEnvio}/{res.total}): falta{' '}
+                                      {res.faltantes
+                                        .map(
+                                          (f) =>
+                                            `${f.producto} (${
+                                              f.envioId
+                                                ? `va en el envío #${f.envioId}`
+                                                : 'aún sin preparar'
+                                            })`
+                                        )
+                                        .join(', ')}
+                                    </li>
+                                  ))}
+                                </ul>
+                              </div>
+                            )}
+                          </td>
+                        </tr>
+                      )}
+                    </React.Fragment>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+
+          {/* Paginación */}
+          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 px-4 py-3 text-xs text-slate-600 dark:border-slate-800 dark:text-slate-400">
+            <div className="flex items-center gap-2">
+              <label htmlFor="filas-por-pagina-envios">Filas por página:</label>
+              <select
+                id="filas-por-pagina-envios"
+                value={porPagina}
+                onChange={(e) => {
+                  setPorPagina(Number(e.target.value));
+                  setPagina(1);
+                }}
+                className="rounded-md border border-slate-200 bg-white px-2 py-1 text-xs text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+              >
+                <option value={10}>10</option>
+                <option value={25}>25</option>
+                <option value={50}>50</option>
+              </select>
+            </div>
+
+            <div className="flex items-center gap-3">
+              <span className="tabular-nums">
+                Página {paginaSegura} de {totalPaginas}
+              </span>
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  disabled={paginaSegura <= 1}
+                  onClick={() => setPagina((p) => Math.max(1, p - 1))}
+                  aria-label="Página anterior"
+                  className="rounded-md border border-slate-200 p-1.5 text-slate-600 hover:bg-slate-50 disabled:opacity-40 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                >
+                  <ChevronLeft className="h-4 w-4" />
+                </button>
+                <button
+                  type="button"
+                  disabled={paginaSegura >= totalPaginas}
+                  onClick={() => setPagina((p) => Math.min(totalPaginas, p + 1))}
+                  aria-label="Página siguiente"
+                  className="rounded-md border border-slate-200 p-1.5 text-slate-600 hover:bg-slate-50 disabled:opacity-40 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                >
+                  <ChevronRight className="h-4 w-4" />
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      <ModalEtiquetasBultos
+        envios={etiquetasEnvios}
+        onCerrar={() => setEtiquetasEnvios(null)}
+      />
+    </div>
+  );
+};
