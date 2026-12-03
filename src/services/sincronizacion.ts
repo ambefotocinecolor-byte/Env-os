@@ -1,14 +1,22 @@
 import {
+  Transaction,
+  WriteBatch,
   collection,
+  deleteField,
   doc,
   getDocs,
+  query,
   runTransaction,
   serverTimestamp,
+  where,
 } from 'firebase/firestore';
 import { db } from '../firebase';
 import {
+  BultoEntregaNacex,
   BultoEnvio,
+  EntregaNacex,
   Envio,
+  EstadoEnvio,
   FaltantePedidoEnvio,
   ImputacionEnvio,
   ImputacionEnvioBulto,
@@ -42,6 +50,25 @@ export function tieneImportePropioBulto(bulto: Pick<BultoEnvio, 'importe'>): boo
   );
 }
 
+export function normalizarNombrePersona(nombre: string | undefined | null): string {
+  return String(nombre || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase()
+    .slice(0, 120);
+}
+
+export function personasCoinciden(
+  a: string | undefined | null,
+  b: string | undefined | null
+): boolean {
+  const na = normalizarNombrePersona(a);
+  const nb = normalizarNombrePersona(b);
+  return Boolean(na && nb && na === nb);
+}
+
 export function obtenerPersonaEfectivaBulto(
   bulto: Pick<BultoEnvio, 'personaEnvio'>,
   envio: Pick<Envio, 'personaEnvio'>
@@ -50,6 +77,515 @@ export function obtenerPersonaEfectivaBulto(
   if (propia) return propia.slice(0, 120);
   const delEnvio = typeof envio.personaEnvio === 'string' ? envio.personaEnvio.trim() : '';
   return delEnvio.slice(0, 120);
+}
+
+export function calcularPersonasEnvio(
+  envio: Pick<Envio, 'personaEnvio' | 'bultos'>
+): string[] {
+  const unicas = new Set<string>();
+  const bultos = envio.bultos || [];
+  if (bultos.length === 0) {
+    const p = normalizarNombrePersona(envio.personaEnvio);
+    if (p) unicas.add(p);
+    return Array.from(unicas).slice(0, 20);
+  }
+  for (const b of bultos) {
+    const efectiva = obtenerPersonaEfectivaBulto(b, envio);
+    const norm = normalizarNombrePersona(efectiva);
+    if (norm) unicas.add(norm);
+  }
+  return Array.from(unicas).slice(0, 20);
+}
+
+export function slugificarPersonaClave(clave: string): string {
+  const slug = String(clave || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 72);
+  return slug || 'persona';
+}
+
+export function generarIdEntregaNacex(
+  envioId: number,
+  personaClave: string,
+  pedidoId: number
+): string {
+  const eid = Math.max(1, Math.trunc(Number(envioId) || 1));
+  const pid = Math.max(1, Math.trunc(Number(pedidoId) || 1));
+  const slug = slugificarPersonaClave(personaClave);
+  return `${eid}__${slug}__${pid}`.slice(0, 128);
+}
+
+export interface ObjetivoEntregaNacex {
+  docId: string;
+  envioId: number;
+  envioReferencia: string;
+  personaEnvio: string;
+  personaClave: string;
+  pedidoId: number;
+  pedidoReferencia: string;
+  bultos: BultoEntregaNacex[];
+}
+
+export function construirObjetivosEntregaNacexParaEnvio(
+  envio: Pick<Envio, 'id' | 'referencia' | 'personaEnvio' | 'estado' | 'bultos'>,
+  pedidosMap: Map<number, Pedido>
+): Map<string, ObjetivoEntregaNacex> {
+  const mapa = new Map<string, ObjetivoEntregaNacex>();
+  if (envio.estado !== 'Enviado') return mapa;
+
+  const envioIdNum = Math.max(1, Math.trunc(Number(envio.id) || 1));
+  const envioRef =
+    String(envio.referencia || `ENV-${envioIdNum}`)
+      .trim()
+      .slice(0, 32) || `ENV-${envioIdNum}`;
+
+  for (const bulto of envio.bultos || []) {
+    const personaVisible = obtenerPersonaEfectivaBulto(bulto, envio);
+    const personaClave = normalizarNombrePersona(personaVisible);
+    if (!personaVisible || !personaClave) continue;
+
+    const pedidoIdNum = Math.max(1, Math.trunc(Number(bulto.pedidoId) || 1));
+    const pedido = pedidosMap.get(pedidoIdNum);
+    const pedidoRef =
+      String(pedido?.referencia || bulto.pedidoReferencia || `PED${pedidoIdNum}`)
+        .trim()
+        .slice(0, 32) || `PED${pedidoIdNum}`;
+
+    let numeroBultoPedido =
+      typeof bulto.numeroBultoPedido === 'number' &&
+      Number.isInteger(bulto.numeroBultoPedido) &&
+      bulto.numeroBultoPedido >= 1
+        ? bulto.numeroBultoPedido
+        : 1;
+    let totalBultosPedido =
+      typeof bulto.totalBultosPedido === 'number' &&
+      Number.isInteger(bulto.totalBultosPedido) &&
+      bulto.totalBultosPedido >= 1
+        ? bulto.totalBultosPedido
+        : 1;
+
+    if (pedido && Array.isArray(pedido.lineas) && pedido.lineas.length > 0) {
+      totalBultosPedido = pedido.lineas.length;
+      const idxLinea = bulto.lineaId
+        ? pedido.lineas.findIndex((l) => l.id === bulto.lineaId)
+        : pedido.lineas.findIndex((l) => l.producto.trim() === bulto.producto.trim());
+      if (idxLinea >= 0) {
+        const linea = pedido.lineas[idxLinea];
+        numeroBultoPedido =
+          typeof linea.numeroBultoPedido === 'number' &&
+          Number.isInteger(linea.numeroBultoPedido) &&
+          linea.numeroBultoPedido >= 1 &&
+          linea.numeroBultoPedido <= totalBultosPedido
+            ? linea.numeroBultoPedido
+            : idxLinea + 1;
+      }
+    }
+
+    const docId = generarIdEntregaNacex(envioIdNum, personaClave, pedidoIdNum);
+    let objetivo = mapa.get(docId);
+    if (!objetivo) {
+      objetivo = {
+        docId,
+        envioId: envioIdNum,
+        envioReferencia: envioRef,
+        personaEnvio: personaVisible.slice(0, 120),
+        personaClave: personaClave.slice(0, 120),
+        pedidoId: pedidoIdNum,
+        pedidoReferencia: pedidoRef,
+        bultos: [],
+      };
+      mapa.set(docId, objetivo);
+    }
+
+    if (objetivo.bultos.length < 50) {
+      objetivo.bultos.push({
+        numeroBultoPedido: Math.max(1, Math.trunc(numeroBultoPedido)),
+        totalBultosPedido: Math.max(1, Math.trunc(totalBultosPedido)),
+        producto: String(bulto.producto || '').trim().slice(0, 200),
+        cantidad: Math.max(1, Math.trunc(Number(bulto.cantidad) || 1)),
+      });
+    }
+  }
+
+  for (const objetivo of mapa.values()) {
+    objetivo.bultos.sort((a, b) => {
+      if (a.numeroBultoPedido !== b.numeroBultoPedido) {
+        return a.numeroBultoPedido - b.numeroBultoPedido;
+      }
+      return a.producto.localeCompare(b.producto, 'es');
+    });
+  }
+
+  return mapa;
+}
+
+export function sonBultosEntregaNacexIguales(
+  a?: BultoEntregaNacex[],
+  b?: BultoEntregaNacex[]
+): boolean {
+  return JSON.stringify(a || []) === JSON.stringify(b || []);
+}
+
+export async function buscarEntregasNacexPorEnvioIds(
+  envioIds: number[]
+): Promise<Map<string, EntregaNacex>> {
+  const mapa = new Map<string, EntregaNacex>();
+  const unicos = Array.from(
+    new Set(
+      (envioIds || [])
+        .map((id) => Math.trunc(Number(id)))
+        .filter((id) => Number.isInteger(id) && id > 0)
+    )
+  );
+  if (unicos.length === 0) return mapa;
+
+  for (let i = 0; i < unicos.length; i += 30) {
+    const chunk = unicos.slice(i, i + 30);
+    const snap = await getDocs(
+      query(collection(db, 'entregasNacex'), where('envioId', 'in', chunk))
+    );
+    for (const d of snap.docs) {
+      mapa.set(d.id, { ...(d.data() as EntregaNacex), id: d.id });
+    }
+  }
+
+  return mapa;
+}
+
+export function recopilarDocIdsEntregaNacex(
+  envios: Array<Pick<Envio, 'id' | 'referencia' | 'personaEnvio' | 'estado' | 'bultos'>>,
+  pedidosMap: Map<number, Pedido>,
+  preexistentes?: Map<string, EntregaNacex>
+): string[] {
+  const ids = new Set<string>();
+  if (preexistentes) {
+    for (const docId of preexistentes.keys()) {
+      ids.add(docId);
+    }
+  }
+  for (const envio of envios) {
+    const objetivos = construirObjetivosEntregaNacexParaEnvio(envio, pedidosMap);
+    for (const docId of objetivos.keys()) {
+      ids.add(docId);
+    }
+  }
+  return Array.from(ids);
+}
+
+export type EscrituraEntregaNacex =
+  | { tipo: 'set'; docId: string; data: Record<string, unknown> }
+  | { tipo: 'update'; docId: string; data: Record<string, unknown> }
+  | { tipo: 'delete'; docId: string };
+
+export function planificarSincronizacionEntregasNacex(params: {
+  envios: Array<Pick<Envio, 'id' | 'referencia' | 'personaEnvio' | 'estado' | 'bultos'>>;
+  pedidosMap: Map<number, Pedido>;
+  existentesPorDocId: Map<string, EntregaNacex>;
+  envioIdsEliminados?: number[];
+  anularSiNoEnviado?: boolean;
+}): EscrituraEntregaNacex[] {
+  const {
+    envios,
+    pedidosMap,
+    existentesPorDocId,
+    envioIdsEliminados = [],
+    anularSiNoEnviado = true,
+  } = params;
+
+  const escrituras: EscrituraEntregaNacex[] = [];
+  const existentesPorEnvio = new Map<number, Map<string, EntregaNacex>>();
+
+  for (const [docId, docData] of existentesPorDocId.entries()) {
+    let porEnvio = existentesPorEnvio.get(docData.envioId);
+    if (!porEnvio) {
+      porEnvio = new Map<string, EntregaNacex>();
+      existentesPorEnvio.set(docData.envioId, porEnvio);
+    }
+    porEnvio.set(docId, docData);
+  }
+
+  const eliminadosSet = new Set(envioIdsEliminados);
+
+  for (const eid of eliminadosSet) {
+    const docsPrevios = existentesPorEnvio.get(eid);
+    if (!docsPrevios) continue;
+    for (const [docId, previo] of docsPrevios.entries()) {
+      if (previo.estado === 'Pendiente') {
+        escrituras.push({
+          tipo: 'update',
+          docId,
+          data: {
+            estado: 'Anulado',
+            actualizadoEn: serverTimestamp(),
+          },
+        });
+      }
+    }
+  }
+
+  for (const envio of envios) {
+    if (eliminadosSet.has(envio.id)) continue;
+    const docsPrevios = existentesPorEnvio.get(envio.id) || new Map<string, EntregaNacex>();
+
+    if (envio.estado !== 'Enviado') {
+      if (anularSiNoEnviado) {
+        for (const [docId, previo] of docsPrevios.entries()) {
+          if (previo.estado === 'Pendiente') {
+            escrituras.push({
+              tipo: 'update',
+              docId,
+              data: {
+                estado: 'Anulado',
+                actualizadoEn: serverTimestamp(),
+              },
+            });
+          }
+        }
+      }
+      continue;
+    }
+
+    const objetivos = construirObjetivosEntregaNacexParaEnvio(envio, pedidosMap);
+
+    for (const [docId, objetivo] of objetivos.entries()) {
+      const previo = docsPrevios.get(docId);
+
+      if (!previo) {
+        escrituras.push({
+          tipo: 'set',
+          docId,
+          data: {
+            envioId: objetivo.envioId,
+            envioReferencia: objetivo.envioReferencia,
+            personaEnvio: objetivo.personaEnvio,
+            personaClave: objetivo.personaClave,
+            pedidoId: objetivo.pedidoId,
+            pedidoReferencia: objetivo.pedidoReferencia,
+            bultos: objetivo.bultos,
+            estado: 'Pendiente',
+            modificadoTrasEntrega: false,
+            creadoEn: serverTimestamp(),
+            actualizadoEn: serverTimestamp(),
+          },
+        });
+        continue;
+      }
+
+      const bultosCambiaron = !sonBultosEntregaNacexIguales(previo.bultos, objetivo.bultos);
+      const refsCambiaron =
+        previo.envioReferencia !== objetivo.envioReferencia ||
+        previo.pedidoReferencia !== objetivo.pedidoReferencia ||
+        previo.personaEnvio !== objetivo.personaEnvio;
+
+      if (previo.estado === 'Entregado') {
+        if (bultosCambiaron) {
+          escrituras.push({
+            tipo: 'update',
+            docId,
+            data: {
+              envioReferencia: objetivo.envioReferencia,
+              pedidoReferencia: objetivo.pedidoReferencia,
+              personaEnvio: objetivo.personaEnvio,
+              bultos: objetivo.bultos,
+              estado: 'Pendiente',
+              modificadoTrasEntrega: true,
+              entregadoANacexEn: deleteField(),
+              entregadoANacexPor: deleteField(),
+              entregadoANacexUid: deleteField(),
+              registradoPor: deleteField(),
+              actualizadoEn: serverTimestamp(),
+            },
+          });
+        } else if (refsCambiaron) {
+          escrituras.push({
+            tipo: 'update',
+            docId,
+            data: {
+              envioReferencia: objetivo.envioReferencia,
+              pedidoReferencia: objetivo.pedidoReferencia,
+              personaEnvio: objetivo.personaEnvio,
+              actualizadoEn: serverTimestamp(),
+            },
+          });
+        }
+      } else if (previo.estado === 'Anulado') {
+        escrituras.push({
+          tipo: 'update',
+          docId,
+          data: {
+            envioReferencia: objetivo.envioReferencia,
+            pedidoReferencia: objetivo.pedidoReferencia,
+            personaEnvio: objetivo.personaEnvio,
+            bultos: objetivo.bultos,
+            estado: 'Pendiente',
+            modificadoTrasEntrega: false,
+            entregadoANacexEn: deleteField(),
+            entregadoANacexPor: deleteField(),
+            entregadoANacexUid: deleteField(),
+            registradoPor: deleteField(),
+            actualizadoEn: serverTimestamp(),
+          },
+        });
+      } else if (bultosCambiaron || refsCambiaron) {
+        escrituras.push({
+          tipo: 'update',
+          docId,
+          data: {
+            envioReferencia: objetivo.envioReferencia,
+            pedidoReferencia: objetivo.pedidoReferencia,
+            personaEnvio: objetivo.personaEnvio,
+            bultos: objetivo.bultos,
+            actualizadoEn: serverTimestamp(),
+          },
+        });
+      }
+    }
+
+    for (const [docId, previo] of docsPrevios.entries()) {
+      if (objetivos.has(docId)) continue;
+      if (previo.estado === 'Pendiente') {
+        escrituras.push({ tipo: 'delete', docId });
+      } else if (previo.estado === 'Entregado') {
+        escrituras.push({
+          tipo: 'update',
+          docId,
+          data: {
+            estado: 'Anulado',
+            actualizadoEn: serverTimestamp(),
+          },
+        });
+      }
+    }
+  }
+
+  return escrituras;
+}
+
+export function aplicarEscriturasEntregasNacexEnTransaccion(
+  transaction: Transaction,
+  escrituras: EscrituraEntregaNacex[]
+): void {
+  for (const op of escrituras) {
+    const ref = doc(db, 'entregasNacex', op.docId);
+    if (op.tipo === 'set') {
+      transaction.set(ref, op.data);
+    } else if (op.tipo === 'update') {
+      transaction.update(ref, op.data);
+    } else {
+      transaction.delete(ref);
+    }
+  }
+}
+
+export function aplicarEscrituraEntregaNacexEnBatch(
+  batch: WriteBatch,
+  op: EscrituraEntregaNacex
+): void {
+  const ref = doc(db, 'entregasNacex', op.docId);
+  if (op.tipo === 'set') {
+    batch.set(ref, op.data);
+  } else if (op.tipo === 'update') {
+    batch.update(ref, op.data);
+  } else {
+    batch.delete(ref);
+  }
+}
+
+export function esEnvioPendienteEntregaANacex(
+  envio: Pick<Envio, 'id' | 'estado'> | undefined | null,
+  entregasNacex: EntregaNacex[]
+): boolean {
+  if (!envio || envio.estado !== 'Enviado') return false;
+  return entregasNacex.some(
+    (d) => d.envioId === envio.id && d.estado === 'Pendiente'
+  );
+}
+
+export interface ResumenEntregaANacexEnvio {
+  totalDocs: number;
+  pendientes: number;
+  entregados: number;
+  pendiente: boolean;
+  entregadoCompleto: boolean;
+  entregadoParcial: boolean;
+  sinAsignar: boolean;
+  docsActivos: EntregaNacex[];
+  entregas: Array<{
+    por: string;
+    fecha?: unknown;
+    registradoPor?: string;
+  }>;
+}
+
+export function resumenEntregaANacexEnvio(
+  envioId: number,
+  entregasNacex: EntregaNacex[],
+  envioEstado?: EstadoEnvio
+): ResumenEntregaANacexEnvio {
+  const docsActivos = entregasNacex.filter(
+    (d) => d.envioId === envioId && d.estado !== 'Anulado'
+  );
+  const docsPendientes = docsActivos.filter((d) => d.estado === 'Pendiente');
+  const docsEntregados = docsActivos.filter((d) => d.estado === 'Entregado');
+
+  const entregasPorClave = new Map<
+    string,
+    { por: string; fecha?: unknown; registradoPor?: string }
+  >();
+
+  for (const d of docsEntregados) {
+    const por =
+      (typeof d.entregadoANacexPor === 'string' && d.entregadoANacexPor.trim()) ||
+      (typeof d.personaEnvio === 'string' && d.personaEnvio.trim()) ||
+      'Persona';
+    const clave = normalizarNombrePersona(por) || por.toLowerCase();
+    const previa = entregasPorClave.get(clave);
+    if (!previa) {
+      entregasPorClave.set(clave, {
+        por,
+        fecha: d.entregadoANacexEn,
+        ...(d.registradoPor?.trim() ? { registradoPor: d.registradoPor.trim() } : {}),
+      });
+    }
+  }
+
+  const totalDocs = docsActivos.length;
+  const sinAsignar = totalDocs === 0;
+  const pendiente =
+    (envioEstado === undefined || envioEstado === 'Enviado') && docsPendientes.length > 0;
+  const entregadoCompleto = totalDocs > 0 && docsPendientes.length === 0 && docsEntregados.length > 0;
+  const entregadoParcial = docsEntregados.length > 0 && docsPendientes.length > 0;
+
+  return {
+    totalDocs,
+    pendientes: docsPendientes.length,
+    entregados: docsEntregados.length,
+    pendiente,
+    entregadoCompleto,
+    entregadoParcial,
+    sinAsignar,
+    docsActivos,
+    entregas: Array.from(entregasPorClave.values()),
+  };
+}
+
+export function buscarBultoEnvioParaLinea(
+  envios: Envio[],
+  linea: Pick<LineaPedido, 'id' | 'producto' | 'envioId'>,
+  pedidoId: number
+): { envio: Envio; bulto?: BultoEnvio } | null {
+  if (!linea.envioId) return null;
+  const envio = envios.find((e) => e.id === linea.envioId);
+  if (!envio) return null;
+  const bulto = (envio.bultos || []).find(
+    (b) =>
+      b.pedidoId === pedidoId &&
+      (b.lineaId ? b.lineaId === linea.id : b.producto.trim() === linea.producto.trim())
+  );
+  return { envio, bulto };
 }
 
 export function calcularSumaBultosEnvio(bultos: Array<Pick<BultoEnvio, 'importe'>>): number {
@@ -202,6 +738,37 @@ export function sanitizarBultoEnvio(b: BultoEnvio, numeroBulto: number): BultoEn
   }
   if (b.entregado === true && b.entregadoEn !== undefined && b.entregadoEn !== null) {
     limpio.entregadoEn = b.entregadoEn;
+  }
+  if (typeof b.entregadoANacex === 'boolean') {
+    limpio.entregadoANacex = b.entregadoANacex;
+  }
+  if (
+    b.entregadoANacex === true &&
+    b.entregadoANacexEn !== undefined &&
+    b.entregadoANacexEn !== null
+  ) {
+    limpio.entregadoANacexEn = b.entregadoANacexEn;
+  }
+  if (
+    b.entregadoANacex === true &&
+    typeof b.entregadoANacexPor === 'string' &&
+    b.entregadoANacexPor.trim()
+  ) {
+    limpio.entregadoANacexPor = b.entregadoANacexPor.trim().slice(0, 120);
+  }
+  if (
+    b.entregadoANacex === true &&
+    typeof b.entregadoANacexUid === 'string' &&
+    b.entregadoANacexUid.trim()
+  ) {
+    limpio.entregadoANacexUid = b.entregadoANacexUid.trim().slice(0, 128);
+  }
+  if (
+    b.entregadoANacex === true &&
+    typeof b.registradoPor === 'string' &&
+    b.registradoPor.trim()
+  ) {
+    limpio.registradoPor = b.registradoPor.trim().slice(0, 120);
   }
 
   return limpio;

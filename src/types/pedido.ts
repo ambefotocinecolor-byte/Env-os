@@ -118,7 +118,7 @@ export interface Pedido {
   actualizadoEn?: unknown;
 }
 
-export type RolUsuario = 'admin' | 'operador' | 'nacex';
+export type RolUsuario = 'admin' | 'operador' | 'nacex' | 'persona_envio';
 
 export interface UserProfile {
   uid: string;
@@ -126,6 +126,8 @@ export interface UserProfile {
   email: string;
   nombre: string;
   rol: RolUsuario;
+  personaEnvio?: string;
+  personaClave?: string;
   activo: boolean;
   creadoEn?: unknown;
   actualizadoEn?: unknown;
@@ -168,6 +170,11 @@ export interface BultoEnvio {
   personaEnvio?: string;
   entregado?: boolean;
   entregadoEn?: unknown;
+  entregadoANacex?: boolean;
+  entregadoANacexEn?: unknown;
+  entregadoANacexPor?: string;
+  entregadoANacexUid?: string;
+  registradoPor?: string;
 }
 
 export interface FaltantePedidoEnvio {
@@ -198,12 +205,41 @@ export interface Envio {
   fecha: string; // AAAA-MM-DD
   importe: number;
   personaEnvio: string;
+  personasEnvio?: string[];
   estado: EstadoEnvio;
   bultos: BultoEnvio[];
   resumenPedidos?: ResumenPedidoEnvio[];
   calcularImporteDesdeBultos?: boolean;
   historialEstados: HistorialEstadoEnvio[];
   creadoPor?: string;
+  creadoEn?: unknown;
+  actualizadoEn?: unknown;
+}
+
+export type EstadoEntregaNacex = 'Pendiente' | 'Entregado' | 'Anulado';
+
+export interface BultoEntregaNacex {
+  numeroBultoPedido: number;
+  totalBultosPedido: number;
+  producto: string;
+  cantidad: number;
+}
+
+export interface EntregaNacex {
+  id: string;
+  envioId: number;
+  envioReferencia: string;
+  personaEnvio: string;
+  personaClave: string;
+  pedidoId: number;
+  pedidoReferencia: string;
+  bultos: BultoEntregaNacex[];
+  estado: EstadoEntregaNacex;
+  modificadoTrasEntrega: boolean;
+  entregadoANacexEn?: unknown;
+  entregadoANacexPor?: string;
+  entregadoANacexUid?: string;
+  registradoPor?: string;
   creadoEn?: unknown;
   actualizadoEn?: unknown;
 }
@@ -223,13 +259,129 @@ export interface SeleccionBultoItem {
 export type VistaActiva =
   | 'dashboard'
   | 'envios'
+  | 'persona_entrega'
+  | 'persona_entregados'
   | 'pedidos'
   | 'detalle'
   | 'nuevo'
   | 'importar'
   | 'exportar'
   | 'usuarios'
-  | 'nacex';
+  | 'nacex'
+  | 'config_ticket';
+
+export type AnchoPapelTicket = 80 | 58;
+
+export interface ConfigTicket {
+  empresaNombre: string;
+  empresaNrt: string;
+  empresaDireccion: string;
+  empresaCp: string;
+  empresaPais: string;
+  empresaTelefono: string;
+  pdv: string;
+  serie: string;
+  tiposIgi: number[];
+  preciosConIgi: boolean;
+  anchoPapelDefecto: AnchoPapelTicket;
+  anchoImprimible80: number;
+  anchoImprimible58: number;
+  mostrarOP: boolean;
+  mostrarPedidoEnLinea: boolean;
+  mostrarDocumentoNoFiscal: boolean;
+  textoDocumentoNoFiscal: string;
+  mostrarEtiquetaCopia: boolean;
+  textoCopia: string;
+  textoPie: string;
+  logoDataUrl?: string;
+  actualizadoEn?: unknown;
+  actualizadoPor?: string;
+}
+
+export const TIPOS_IGI_DEFECTO: number[] = [0, 1, 2.5, 4.5, 9.5];
+
+export const FORMAS_PAGO_TICKET: Array<{ valor: string; etiqueta: string }> = [
+  { valor: '', etiqueta: 'No mostrar' },
+  { valor: 'Efectivo', etiqueta: 'Efectivo' },
+  { valor: 'Tarjeta', etiqueta: 'Tarjeta' },
+  { valor: 'Transferencia', etiqueta: 'Transferencia' },
+  { valor: 'Pendiente de cobro', etiqueta: 'Pendiente de cobro' },
+];
+
+export const CONFIG_TICKET_DEFECTO: ConfigTicket = {
+  empresaNombre: 'FOTO CINE COLOR 2015 S.L.',
+  empresaNrt: 'L712751G',
+  empresaDireccion: 'MERITXELL',
+  empresaCp: 'AD500',
+  empresaPais: 'ANDORRA',
+  empresaTelefono: '+376 349343',
+  pdv: 'PUESTO 1 - FOTO CINE COLOR',
+  serie: 'ENV',
+  tiposIgi: [0, 1, 2.5, 4.5, 9.5],
+  preciosConIgi: true,
+  anchoPapelDefecto: 80,
+  anchoImprimible80: 72,
+  anchoImprimible58: 52.5,
+  mostrarOP: true,
+  mostrarPedidoEnLinea: true,
+  mostrarDocumentoNoFiscal: true,
+  textoDocumentoNoFiscal: 'Documento no fiscal',
+  mostrarEtiquetaCopia: true,
+  textoCopia: '*** COPIA ***',
+  textoPie: '****Gracias por su visita****',
+};
+
+export interface LineaTicketEnvio {
+  descripcion: string;
+  pedidoId?: number;
+  numeroBultoPedido?: number;
+  totalBultosPedido?: number;
+  unidades: number;
+  precioCent: number;
+  descuento: number;
+  tipoIgi: number;
+  importeCent: number;
+  manual: boolean;
+}
+
+export interface DesgloseIgiTicket {
+  tipo: number;
+  baseCent: number;
+  cuotaCent: number;
+}
+
+export interface ImpresionTicket {
+  fecha: unknown;
+  usuario: string;
+  anchoPapel: number;
+  copia: boolean;
+}
+
+export interface TicketEnvio {
+  envioId: number;
+  envioReferencia: string;
+  numero: string;
+  serie: string;
+  anio: number;
+  correlativo: number;
+  fecha: unknown;
+  lineas: LineaTicketEnvio[];
+  formaPago: string;
+  anchoPapel: AnchoPapelTicket;
+  totalCent: number;
+  desgloseIgi: DesgloseIgiTicket[];
+  atendidoPor: string;
+  creadoPor: string;
+  creadoEn: unknown;
+  actualizadoEn: unknown;
+  impresiones: ImpresionTicket[];
+}
+
+export interface SolicitudTicketEnvio {
+  lineas: LineaTicketEnvio[];
+  formaPago: string;
+  anchoPapel: AnchoPapelTicket;
+}
 
 export interface ToastMensaje {
   id: string;

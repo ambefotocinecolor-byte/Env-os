@@ -21,15 +21,19 @@ import { ModalTrasladarProductos } from '../components/ModalTrasladarProductos';
 import { useAuth } from '../context/AuthContext';
 import { SolicitudTrasladoLinea, usePedidos } from '../context/PedidosContext';
 import {
+  buscarBultoEnvioParaLinea,
   calcularTotalesPedido,
   formatearEstadoIncompletoPedido,
   formatearImporteEUR,
+  normalizarNombrePersona,
   normalizarNumeracionLineasPedido,
+  obtenerPersonaEfectivaBulto,
   redondearImporte,
   sanitizarListaImputacionesManuales,
 } from '../services/sincronizacion';
 import {
   ESTADOS_PEDIDO,
+  EntregaNacex,
   EstadoPedido,
   ImputacionManual,
   LineaPedido,
@@ -81,6 +85,7 @@ export const DetallePedidoView: React.FC<DetallePedidoViewProps> = ({ esNuevo })
   const {
     pedidos,
     envios,
+    entregasNacex,
     pedidoSeleccionadoId,
     avisosPorPedido,
     guardarPedido,
@@ -90,6 +95,15 @@ export const DetallePedidoView: React.FC<DetallePedidoViewProps> = ({ esNuevo })
     setVista,
     agregarToast,
   } = usePedidos();
+
+  const mapaEntregasNacex = useMemo(() => {
+    const mapa = new Map<string, EntregaNacex>();
+    for (const d of entregasNacex) {
+      if (d.estado === 'Anulado') continue;
+      mapa.set(`${d.envioId}::${d.personaClave}::${d.pedidoId}`, d);
+    }
+    return mapa;
+  }, [entregasNacex]);
 
   const esAdmin = userProfile?.rol === 'admin';
 
@@ -1285,6 +1299,10 @@ export const DetallePedidoView: React.FC<DetallePedidoViewProps> = ({ esNuevo })
                   (b.lineaId ? b.lineaId === linea.id : b.producto === linea.producto)
               );
 
+              const matchBultoNacex = !esNuevo
+                ? buscarBultoEnvioParaLinea(envios, linea, form.id)
+                : null;
+
               const totalBultosPedido = form.lineas.length;
               const numeroBultoPedido = idx + 1;
 
@@ -1403,6 +1421,52 @@ export const DetallePedidoView: React.FC<DetallePedidoViewProps> = ({ esNuevo })
                         Sin entregar
                       </span>
                     )}
+
+                    {!esNuevo &&
+                      matchBultoNacex &&
+                      (() => {
+                        const personaNacexBulto = obtenerPersonaEfectivaBulto(
+                          matchBultoNacex.bulto ?? {},
+                          matchBultoNacex.envio
+                        );
+                        const clavePersonaNacex = personaNacexBulto
+                          ? normalizarNombrePersona(personaNacexBulto)
+                          : '';
+                        const docEntregaNacex = clavePersonaNacex
+                          ? mapaEntregasNacex.get(
+                              `${matchBultoNacex.envio.id}::${clavePersonaNacex}::${form.id}`
+                            )
+                          : undefined;
+                        if (docEntregaNacex?.estado === 'Entregado') {
+                          return (
+                            <span className="inline-flex items-center gap-1 rounded-md border border-emerald-200 bg-emerald-50 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-700 dark:border-emerald-800/80 dark:bg-emerald-950/60 dark:text-emerald-300">
+                              <CheckCircle2 className="h-3 w-3 shrink-0" aria-hidden="true" />
+                              <span>
+                                Entregado a Nacex por{' '}
+                                {docEntregaNacex.entregadoANacexPor ||
+                                  personaNacexBulto ||
+                                  'Persona'}
+                                {docEntregaNacex.entregadoANacexEn
+                                  ? ` (${formatearFechaHoraHistorial(
+                                      docEntregaNacex.entregadoANacexEn
+                                    )})`
+                                  : ''}
+                              </span>
+                            </span>
+                          );
+                        }
+                        if (
+                          docEntregaNacex?.estado === 'Pendiente' ||
+                          (matchBultoNacex.envio.estado === 'Enviado' && personaNacexBulto)
+                        ) {
+                          return (
+                            <span className="inline-flex items-center rounded-md border border-orange-300 bg-orange-50 px-2.5 py-0.5 text-[11px] font-semibold text-orange-800 dark:border-orange-800/80 dark:bg-orange-950/60 dark:text-orange-300">
+                              Pendiente de entregar a Nacex
+                            </span>
+                          );
+                        }
+                        return null;
+                      })()}
                   </div>
                 </div>
               );

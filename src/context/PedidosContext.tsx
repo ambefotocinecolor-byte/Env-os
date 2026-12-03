@@ -20,14 +20,19 @@ import {
   traducirErrorTransaccionEntrega,
 } from '../services/entregas';
 import {
+  aplicarEscrituraEntregaNacexEnBatch,
+  aplicarEscriturasEntregasNacexEnTransaccion,
+  buscarEntregasNacexPorEnvioIds,
   buscarEnvioIdsParaPedidos,
   calcularSumaBultosEnvio,
   calcularTotalesPedido,
   construirResumenYEnriquecerEnvio,
   normalizarNumeracionLineasPedido,
   obtenerPosicionBultoEnPedido,
+  planificarSincronizacionEntregasNacex,
   prepararActualizacionImputacionesPedido,
   recalcularPedidos,
+  recopilarDocIdsEntregaNacex,
   redondearImporte,
   sanitizarBultoEnvio,
   sanitizarListaImputacionesManuales,
@@ -37,8 +42,20 @@ import {
   traducirErrorSincronizacion,
 } from '../services/sincronizacion';
 import {
+  calcularDesgloseYTotalTicket,
+  clavePeriodoTicket,
+  formatearFechaHoraAndorra,
+  formatearNumeroTicket,
+  sanitizarConfigTicket,
+  serializarImpresionesTicket,
+} from '../services/tickets';
+import {
+  AnchoPapelTicket,
   AvisoCalidad,
   BultoEnvio,
+  CONFIG_TICKET_DEFECTO,
+  ConfigTicket,
+  EntregaNacex,
   Envio,
   EstadoEnvio,
   EstadoPedido,
@@ -47,10 +64,13 @@ import {
   HistorialTraslado,
   ImputacionEnvio,
   LineaPedido,
+  LineaTicketEnvio,
   Pedido,
   ProductoTrasladado,
   ResumenPedidoEnvio,
   SeleccionBultoItem,
+  SolicitudTicketEnvio,
+  TicketEnvio,
   ToastMensaje,
   VistaActiva,
 } from '../types/pedido';
@@ -84,6 +104,7 @@ export interface ParamsCrearEnvio {
   calcularImporteDesdeBultos?: boolean;
   fecha: string;
   estado: EstadoEnvio;
+  ticket?: SolicitudTicketEnvio;
 }
 
 interface PedidosContextValue {
@@ -96,9 +117,29 @@ interface PedidosContextValue {
 
   envios: Envio[];
   cargandoEnvios: boolean;
+  entregasNacex: EntregaNacex[];
+  cargandoEntregasNacex: boolean;
   envioSeleccionadoId: number | null;
   setEnvioSeleccionadoId: (id: number | null) => void;
   abrirDetalleEnvio: (id: number) => void;
+  filtroPendienteNacexEnvios: boolean;
+  setFiltroPendienteNacexEnvios: React.Dispatch<React.SetStateAction<boolean>>;
+  abrirEnviosPendientesNacex: () => void;
+
+  configTicket: ConfigTicket;
+  ticketsEnvio: TicketEnvio[];
+  ticketsPorEnvioId: Map<number, TicketEnvio>;
+  ticketRecienCreadoPreview: TicketEnvio | null;
+  cerrarTicketRecienCreadoPreview: () => void;
+  guardarConfigTicket: (config: ConfigTicket) => Promise<void>;
+  guardarTicketEnvio: (params: {
+    envioId: number;
+    envioReferencia?: string;
+    lineas: LineaTicketEnvio[];
+    formaPago: string;
+    anchoPapel: AnchoPapelTicket;
+  }) => Promise<TicketEnvio>;
+  registrarImpresionTicket: (envioId: number, anchoPapel: AnchoPapelTicket) => Promise<boolean>;
 
   seleccionBultos: SeleccionBultoItem[];
   envioDestinoParaAnadirId: number | null;
@@ -429,18 +470,26 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const [cargandoPedidos, setCargandoPedidos] = useState<boolean>(false);
   const [envios, setEnvios] = useState<Envio[]>([]);
   const [cargandoEnvios, setCargandoEnvios] = useState<boolean>(false);
+  const [entregasNacex, setEntregasNacex] = useState<EntregaNacex[]>([]);
+  const [cargandoEntregasNacex, setCargandoEntregasNacex] = useState<boolean>(false);
+  const [configTicket, setConfigTicket] = useState<ConfigTicket>(CONFIG_TICKET_DEFECTO);
+  const [ticketsEnvio, setTicketsEnvio] = useState<TicketEnvio[]>([]);
+  const [ticketRecienCreadoPreview, setTicketRecienCreadoPreview] =
+    useState<TicketEnvio | null>(null);
   const [errorFatalFirestore, setErrorFatalFirestore] = useState<Error | null>(null);
 
   const [tema, setTema] = useState<'light' | 'dark'>(cargarTemaInicial);
   const [vistaRaw, setVistaRaw] = useState<VistaActiva>('dashboard');
   const [pedidoSeleccionadoId, setPedidoSeleccionadoId] = useState<number | null>(null);
   const [envioSeleccionadoId, setEnvioSeleccionadoId] = useState<number | null>(null);
+  const [filtroPendienteNacexEnvios, setFiltroPendienteNacexEnvios] = useState<boolean>(false);
   const [envioDestinoParaAnadirId, setEnvioDestinoParaAnadirId] = useState<number | null>(null);
   const [seleccionBultos, setSeleccionBultos] = useState<SeleccionBultoItem[]>([]);
   const [filtros, setFiltros] = useState<FiltrosPedidos>(FILTROS_INICIALES);
   const [historialClienteEmail, setHistorialClienteEmail] = useState<string | null>(null);
   const [toasts, setToasts] = useState<ToastMensaje[]>([]);
   const estadosPedidosPreviosRef = useRef<Map<number, EstadoPedido> | null>(null);
+  const reconciliacionNacexRef = useRef<Set<string>>(new Set());
 
   const setVista = useCallback(
     (destino: VistaActiva) => {
@@ -448,7 +497,14 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
         setVistaRaw('nacex');
         return;
       }
-      if (userProfile?.rol === 'operador' && (destino === 'usuarios' || destino === 'nacex')) {
+      if (userProfile?.rol === 'persona_envio') {
+        setVistaRaw(destino === 'persona_entregados' ? 'persona_entregados' : 'persona_entrega');
+        return;
+      }
+      if (
+        userProfile?.rol === 'operador' &&
+        (destino === 'usuarios' || destino === 'nacex' || destino === 'config_ticket')
+      ) {
         setVistaRaw('dashboard');
         return;
       }
@@ -463,7 +519,8 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
       authEstado !== 'autenticado' ||
       !firebaseUser ||
       !userProfile ||
-      userProfile.rol === 'nacex'
+      userProfile.rol === 'nacex' ||
+      userProfile.rol === 'persona_envio'
     ) {
       estadosPedidosPreviosRef.current = null;
       setPedidos([]);
@@ -532,7 +589,8 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
       authEstado !== 'autenticado' ||
       !firebaseUser ||
       !userProfile ||
-      userProfile.rol === 'nacex'
+      userProfile.rol === 'nacex' ||
+      userProfile.rol === 'persona_envio'
     ) {
       setEnvios([]);
       setCargandoEnvios(false);
@@ -560,6 +618,168 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
     return () => unsubscribe();
   }, [authEstado, firebaseUser, userProfile]);
+
+  // Suscripción en tiempo real a entregasNacex (solo admin/operador)
+  useEffect(() => {
+    if (
+      authEstado !== 'autenticado' ||
+      !firebaseUser ||
+      !userProfile ||
+      (userProfile.rol !== 'admin' && userProfile.rol !== 'operador')
+    ) {
+      setEntregasNacex([]);
+      setCargandoEntregasNacex(false);
+      return;
+    }
+
+    setCargandoEntregasNacex(true);
+    const q = query(collection(db, 'entregasNacex'), orderBy('actualizadoEn', 'desc'));
+    const unsubscribe = onSnapshot(
+      q,
+      (snapshot) => {
+        const lista = snapshot.docs.map((docSnap) => ({
+          ...(docSnap.data() as EntregaNacex),
+          id: docSnap.id,
+        }));
+        setEntregasNacex(lista);
+        setCargandoEntregasNacex(false);
+      },
+      (error) => {
+        setCargandoEntregasNacex(false);
+        try {
+          handleFirestoreError(error, OperationType.GET, 'entregasNacex');
+        } catch (wrapped) {
+          setErrorFatalFirestore(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
+        }
+      }
+    );
+
+    return () => unsubscribe();
+  }, [authEstado, firebaseUser, userProfile]);
+
+  // Suscripción en tiempo real a config/ticket (solo admin/operador)
+  useEffect(() => {
+    if (
+      authEstado !== 'autenticado' ||
+      !firebaseUser ||
+      !userProfile ||
+      (userProfile.rol !== 'admin' && userProfile.rol !== 'operador')
+    ) {
+      setConfigTicket(CONFIG_TICKET_DEFECTO);
+      return;
+    }
+
+    const unsubscribe = onSnapshot(
+      doc(db, 'config', 'ticket'),
+      (snap) => {
+        if (snap.exists()) {
+          setConfigTicket(sanitizarConfigTicket(snap.data() as ConfigTicket));
+        } else {
+          setConfigTicket(CONFIG_TICKET_DEFECTO);
+        }
+      },
+      () => {
+        // Fallback silencioso a configuración por defecto si aún no existe o hay error transitorio
+        setConfigTicket(CONFIG_TICKET_DEFECTO);
+      }
+    );
+
+    return () => unsubscribe();
+  }, [authEstado, firebaseUser, userProfile]);
+
+  // Suscripción en tiempo real a ticketsEnvio (solo admin/operador; nacex/persona_envio sin acceso)
+  useEffect(() => {
+    if (
+      authEstado !== 'autenticado' ||
+      !firebaseUser ||
+      !userProfile ||
+      (userProfile.rol !== 'admin' && userProfile.rol !== 'operador')
+    ) {
+      setTicketsEnvio([]);
+      return;
+    }
+
+    const unsubscribe = onSnapshot(
+      collection(db, 'ticketsEnvio'),
+      (snapshot) => {
+        const lista = snapshot.docs.map((docSnap) => docSnap.data() as TicketEnvio);
+        setTicketsEnvio(lista);
+      },
+      (error) => {
+        try {
+          handleFirestoreError(error, OperationType.GET, 'ticketsEnvio');
+        } catch (wrapped) {
+          setErrorFatalFirestore(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
+        }
+      }
+    );
+
+    return () => unsubscribe();
+  }, [authEstado, firebaseUser, userProfile]);
+
+  // Reconciliación idempotente de entregasNacex para envíos previos o cerrados por Nacex
+  useEffect(() => {
+    if (
+      authEstado !== 'autenticado' ||
+      !userProfile ||
+      (userProfile.rol !== 'admin' && userProfile.rol !== 'operador') ||
+      cargandoPedidos ||
+      cargandoEnvios ||
+      cargandoEntregasNacex
+    ) {
+      return;
+    }
+
+    const pedidosMap = new Map<number, Pedido>(pedidos.map((p) => [p.id, p]));
+    const existentesPorDocId = new Map<string, EntregaNacex>(
+      entregasNacex.map((d) => [d.id, d])
+    );
+
+    const enviosPorId = new Map<number, Envio>(envios.map((e) => [e.id, e]));
+    const escriturasPendientes = planificarSincronizacionEntregasNacex({
+      envios: envios.filter((e) => e.estado === 'Enviado' || entregasNacex.some((d) => d.envioId === e.id && d.estado === 'Pendiente')),
+      pedidosMap,
+      existentesPorDocId,
+      envioIdsEliminados: Array.from(
+        new Set(
+          entregasNacex
+            .filter((d) => d.estado === 'Pendiente' && !enviosPorId.has(d.envioId))
+            .map((d) => d.envioId)
+        )
+      ),
+    }).filter((op) => {
+      const clave = `${op.tipo}:${op.docId}`;
+      if (reconciliacionNacexRef.current.has(clave)) return false;
+      reconciliacionNacexRef.current.add(clave);
+      return true;
+    });
+
+    if (escriturasPendientes.length === 0) return;
+
+    void (async () => {
+      try {
+        for (let i = 0; i < escriturasPendientes.length; i += TAMANO_LOTE_FIRESTORE) {
+          const trozo = escriturasPendientes.slice(i, i + TAMANO_LOTE_FIRESTORE);
+          const batch = writeBatch(db);
+          for (const op of trozo) {
+            aplicarEscrituraEntregaNacexEnBatch(batch, op);
+          }
+          await batch.commit();
+        }
+      } catch {
+        // Ignorar fallos transitorios de reconciliación en segundo plano
+      }
+    })();
+  }, [
+    authEstado,
+    userProfile,
+    cargandoPedidos,
+    cargandoEnvios,
+    cargandoEntregasNacex,
+    pedidos,
+    envios,
+    entregasNacex,
+  ]);
 
   // Mantener seleccionBultos limpia respecto a cambios en pedidos en tiempo real
   useEffect(() => {
@@ -616,16 +836,29 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
       if (vistaRaw !== 'nacex') setVistaRaw('nacex');
       return;
     }
+    if (userProfile.rol === 'persona_envio') {
+      if (vistaRaw !== 'persona_entrega' && vistaRaw !== 'persona_entregados') {
+        setVistaRaw('persona_entrega');
+      }
+      return;
+    }
     if (vistaRaw === 'nacex' && userProfile.rol !== 'admin') {
       setVistaRaw('dashboard');
       return;
     }
-    if (vistaRaw === 'usuarios' && userProfile.rol !== 'admin') {
+    if ((vistaRaw === 'usuarios' || vistaRaw === 'config_ticket') && userProfile.rol !== 'admin') {
       setVistaRaw('dashboard');
     }
   }, [vistaRaw, userProfile]);
 
-  const vista: VistaActiva = userProfile?.rol === 'nacex' ? 'nacex' : vistaRaw;
+  const vista: VistaActiva =
+    userProfile?.rol === 'nacex'
+      ? 'nacex'
+      : userProfile?.rol === 'persona_envio'
+        ? vistaRaw === 'persona_entregados'
+          ? 'persona_entregados'
+          : 'persona_entrega'
+        : vistaRaw;
 
   // Sincronizar clase .dark en <html> y localStorage
   useEffect(() => {
@@ -735,6 +968,12 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
     [setVista]
   );
 
+  const abrirEnviosPendientesNacex = useCallback(() => {
+    setEnvioSeleccionadoId(null);
+    setFiltroPendienteNacexEnvios(true);
+    setVista('envios');
+  }, [setVista]);
+
   const iniciarAnadirBultosAEnvio = useCallback(
     (envioId: number) => {
       setEnvioDestinoParaAnadirId(envioId);
@@ -840,11 +1079,240 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
     setHistorialClienteEmail(null);
   }, []);
 
+  const ticketsPorEnvioId = useMemo(
+    () => new Map<number, TicketEnvio>(ticketsEnvio.map((t) => [t.envioId, t])),
+    [ticketsEnvio]
+  );
+
+  const cerrarTicketRecienCreadoPreview = useCallback(() => {
+    setTicketRecienCreadoPreview(null);
+  }, []);
+
+  const guardarConfigTicket = useCallback(
+    async (cfg: ConfigTicket) => {
+      if (userProfile?.rol !== 'admin') {
+        throw new Error('Solo un administrador puede modificar la configuración del ticket.');
+      }
+      const limpia = sanitizarConfigTicket(cfg);
+      const nombreUsuario = (userProfile.nombre || userProfile.usuario || 'Admin')
+        .trim()
+        .slice(0, 120);
+      try {
+        await setDoc(doc(db, 'config', 'ticket'), {
+          ...limpia,
+          actualizadoPor: nombreUsuario,
+          actualizadoEn: serverTimestamp(),
+        });
+        agregarToast({
+          tipo: 'exito',
+          titulo: 'Configuración del ticket guardada',
+        });
+      } catch (error) {
+        const msg =
+          error instanceof Error && error.message
+            ? error.message
+            : 'No se pudo guardar la configuración del ticket.';
+        agregarToast({
+          tipo: 'error',
+          titulo: 'Error al guardar configuración',
+          descripcion: msg,
+        });
+        throw new Error(msg);
+      }
+    },
+    [userProfile, agregarToast]
+  );
+
+  const guardarTicketEnvio = useCallback(
+    async (params: {
+      envioId: number;
+      envioReferencia?: string;
+      lineas: LineaTicketEnvio[];
+      formaPago: string;
+      anchoPapel: AnchoPapelTicket;
+    }): Promise<TicketEnvio> => {
+      const uid = auth.currentUser?.uid || userProfile?.uid;
+      if (!uid || !userProfile || userProfile.rol === 'nacex' || userProfile.rol === 'persona_envio') {
+        throw new Error('No tienes permisos para guardar tickets.');
+      }
+      if (params.lineas.length === 0) {
+        throw new Error('El ticket debe tener al menos una línea.');
+      }
+      const esAdmin = userProfile.rol === 'admin';
+      const nombreUsuario = (userProfile.nombre || userProfile.usuario || 'Usuario')
+        .trim()
+        .slice(0, 120);
+
+      try {
+        const ticketFinal = await runTransaction(db, async (transaction) => {
+          const ahoraTs = Timestamp.now();
+          const ticketRef = doc(db, 'ticketsEnvio', String(params.envioId));
+          const envioRef = doc(db, 'envios', String(params.envioId));
+          const cfgTicketRef = doc(db, 'config', 'ticket');
+          const contadorTicketsRef = doc(db, 'config', 'contadorTickets');
+
+          const [ticketSnap, envioSnap, cfgSnap, contadorSnap] = await Promise.all([
+            transaction.get(ticketRef),
+            transaction.get(envioRef),
+            transaction.get(cfgTicketRef),
+            transaction.get(contadorTicketsRef),
+          ]);
+
+          if (!envioSnap.exists()) {
+            throw new Error(`El envío #${params.envioId} no existe.`);
+          }
+          const envioData = envioSnap.data() as Envio;
+          if (!esAdmin && envioData.estado === 'Entregado') {
+            throw new Error(
+              'Los operadores no pueden modificar los datos de un ticket de un envío Entregado.'
+            );
+          }
+
+          const cfgEfectiva = cfgSnap.exists()
+            ? sanitizarConfigTicket(cfgSnap.data() as ConfigTicket)
+            : sanitizarConfigTicket(configTicket);
+
+          const calc = calcularDesgloseYTotalTicket(params.lineas, cfgEfectiva.preciosConIgi);
+          const formaPagoLimpia = String(params.formaPago || '').trim().slice(0, 60);
+          const anchoLimpio: AnchoPapelTicket = params.anchoPapel === 58 ? 58 : 80;
+
+          if (ticketSnap.exists()) {
+            const actual = ticketSnap.data() as TicketEnvio;
+            transaction.update(ticketRef, {
+              lineas: calc.lineas,
+              formaPago: formaPagoLimpia,
+              anchoPapel: anchoLimpio,
+              totalCent: calc.totalCent,
+              desgloseIgi: calc.desgloseIgi,
+              actualizadoEn: serverTimestamp(),
+            });
+            return {
+              ...actual,
+              lineas: calc.lineas,
+              formaPago: formaPagoLimpia,
+              anchoPapel: anchoLimpio,
+              totalCent: calc.totalCent,
+              desgloseIgi: calc.desgloseIgi,
+              actualizadoEn: ahoraTs,
+            };
+          }
+
+          const { anio } = formatearFechaHoraAndorra(ahoraTs.toDate());
+          const serie = cfgEfectiva.serie;
+          const periodoKey = clavePeriodoTicket(anio, serie);
+          const anterior = contadorSnap.exists()
+            ? Number((contadorSnap.data() as Record<string, unknown>)[periodoKey] || 0)
+            : 0;
+          const correlativo = Math.max(0, Math.trunc(anterior)) + 1;
+          const numero = formatearNumeroTicket(anio, serie, correlativo);
+
+          const nuevoTicket: TicketEnvio = {
+            envioId: envioData.id,
+            envioReferencia: (params.envioReferencia || envioData.referencia).slice(0, 32),
+            numero,
+            serie,
+            anio,
+            correlativo,
+            fecha: ahoraTs,
+            lineas: calc.lineas,
+            formaPago: formaPagoLimpia,
+            anchoPapel: anchoLimpio,
+            totalCent: calc.totalCent,
+            desgloseIgi: calc.desgloseIgi,
+            atendidoPor: nombreUsuario,
+            creadoPor: uid,
+            creadoEn: serverTimestamp(),
+            actualizadoEn: serverTimestamp(),
+            impresiones: [],
+          };
+
+          if (contadorSnap.exists()) {
+            transaction.update(contadorTicketsRef, {
+              [periodoKey]: correlativo,
+              ultimoPeriodo: periodoKey,
+              actualizadoEn: serverTimestamp(),
+            });
+          } else {
+            transaction.set(contadorTicketsRef, {
+              [periodoKey]: correlativo,
+              ultimoPeriodo: periodoKey,
+              actualizadoEn: serverTimestamp(),
+            });
+          }
+
+          transaction.set(ticketRef, nuevoTicket);
+          return {
+            ...nuevoTicket,
+            creadoEn: ahoraTs,
+            actualizadoEn: ahoraTs,
+          };
+        });
+
+        agregarToast({
+          tipo: 'exito',
+          titulo: `Ticket ${ticketFinal.numero} guardado`,
+        });
+        return ticketFinal;
+      } catch (error) {
+        const msg =
+          error instanceof Error && error.message ? error.message : 'No se pudo guardar el ticket.';
+        agregarToast({
+          tipo: 'error',
+          titulo: 'Error al guardar ticket',
+          descripcion: msg,
+        });
+        throw new Error(msg);
+      }
+    },
+    [userProfile, configTicket, agregarToast]
+  );
+
+  const registrarImpresionTicket = useCallback(
+    async (envioId: number, anchoPapel: AnchoPapelTicket): Promise<boolean> => {
+      if (!userProfile || userProfile.rol === 'nacex' || userProfile.rol === 'persona_envio') {
+        throw new Error('No tienes permisos para imprimir tickets.');
+      }
+      const nombreUsuario = (userProfile.nombre || userProfile.usuario || 'Usuario')
+        .trim()
+        .slice(0, 120);
+      const anchoLimpio: AnchoPapelTicket = anchoPapel === 58 ? 58 : 80;
+
+      const esCopiaRegistrada = await runTransaction(db, async (transaction) => {
+        const ticketRef = doc(db, 'ticketsEnvio', String(envioId));
+        const snap = await transaction.get(ticketRef);
+        if (!snap.exists()) {
+          throw new Error('El ticket no existe todavía.');
+        }
+        const data = snap.data() as TicketEnvio;
+        const prevImpresiones = Array.isArray(data.impresiones) ? data.impresiones : [];
+        const copia = prevImpresiones.length > 0;
+        const nuevasImpresiones = serializarImpresionesTicket([
+          ...prevImpresiones,
+          {
+            fecha: Timestamp.now(),
+            usuario: nombreUsuario,
+            anchoPapel: anchoLimpio,
+            copia,
+          },
+        ]);
+        transaction.update(ticketRef, {
+          impresiones: nuevasImpresiones,
+          anchoPapel: anchoLimpio,
+          actualizadoEn: serverTimestamp(),
+        });
+        return copia;
+      });
+
+      return esCopiaRegistrada;
+    },
+    [userProfile]
+  );
+
   // --- ENVÍOS: Crear desde selección global (runTransaction) ---
   const crearEnvioDesdeSeleccion = useCallback(
     async (params: ParamsCrearEnvio): Promise<number> => {
       const uid = auth.currentUser?.uid || userProfile?.uid;
-      if (!uid || !userProfile || userProfile.rol === 'nacex') {
+      if (!uid || !userProfile || userProfile.rol === 'nacex' || userProfile.rol === 'persona_envio') {
         throw new Error('No tienes permisos para crear envíos.');
       }
       if (params.items.length === 0) {
@@ -853,6 +1321,8 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
       if (params.items.length > 100) {
         throw new Error('Un envío puede incluir como máximo 100 bultos.');
       }
+
+      const personaEnvioLimpia = String(params.personaEnvio || '').trim().slice(0, 120);
 
       const esAdmin = userProfile.rol === 'admin';
       const nombreUsuario = (userProfile.nombre || userProfile.usuario || 'Usuario')
@@ -870,6 +1340,7 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
       const estadoInicial: EstadoEnvio = params.estado || 'Enviado';
       const esEntregaDirecta = estadoInicial === 'Entregado';
+      const conTicket = Boolean(params.ticket && params.ticket.lineas.length > 0);
 
       try {
         const enviosExistentesRelacionadosIds =
@@ -880,19 +1351,25 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
           totalBultos,
           notaIncompleta,
           pedidosCompletados,
+          ticketCreado,
         } = await runTransaction(db, async (transaction) => {
           const ahoraTs = Timestamp.now();
           const contadorRef = doc(db, 'config', 'contadorEnvios');
+          const cfgTicketRef = doc(db, 'config', 'ticket');
+          const contadorTicketsRef = doc(db, 'config', 'contadorTickets');
           const pedidoRefs = pedidoIdsUnicos.map((pid) => doc(db, 'pedidos', String(pid)));
           const otrosEnvioRefs = enviosExistentesRelacionadosIds.map((eid) =>
             doc(db, 'envios', String(eid))
           );
 
-          const [contadorSnap, pedidoSnaps, otrosEnvioSnaps] = await Promise.all([
-            transaction.get(contadorRef),
-            Promise.all(pedidoRefs.map((ref) => transaction.get(ref))),
-            Promise.all(otrosEnvioRefs.map((ref) => transaction.get(ref))),
-          ]);
+          const [contadorSnap, pedidoSnaps, otrosEnvioSnaps, cfgTicketSnap, contadorTicketsSnap] =
+            await Promise.all([
+              transaction.get(contadorRef),
+              Promise.all(pedidoRefs.map((ref) => transaction.get(ref))),
+              Promise.all(otrosEnvioRefs.map((ref) => transaction.get(ref))),
+              conTicket ? transaction.get(cfgTicketRef) : Promise.resolve(null),
+              conTicket ? transaction.get(contadorTicketsRef) : Promise.resolve(null),
+            ]);
 
           const ultimoIdContador = contadorSnap.exists()
             ? Number((contadorSnap.data() as { ultimoId?: number }).ultimoId || 0)
@@ -1030,7 +1507,7 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
             referencia: refFinal,
             fecha: fechaFinal,
             importe: importeSeguro,
-            personaEnvio: String(params.personaEnvio || '').trim().slice(0, 120),
+            personaEnvio: personaEnvioLimpia,
             estado: estadoInicial,
             bultos: resumenNuevo.bultos,
             resumenPedidos: resumenNuevo.resumenPedidos,
@@ -1048,10 +1525,61 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
             actualizadoEn: serverTimestamp(),
           };
 
+          const escriturasEntregasNacex = planificarSincronizacionEntregasNacex({
+            envios: [envioDocData],
+            pedidosMap: pedidosMapFinal,
+            existentesPorDocId: new Map(),
+          });
+
           const enviosParaRecalculo: Envio[] = [
             ...otrosEnviosExistentes,
             envioDocData,
           ];
+
+          let ticketParaGuardar: TicketEnvio | null = null;
+          let periodoTicket = '';
+          let correlativoTicket = 0;
+          if (conTicket && params.ticket) {
+            const cfgEfectiva =
+              cfgTicketSnap && cfgTicketSnap.exists()
+                ? sanitizarConfigTicket(cfgTicketSnap.data() as ConfigTicket)
+                : sanitizarConfigTicket(configTicket);
+            const { anio } = formatearFechaHoraAndorra(ahoraTs.toDate());
+            const serie = cfgEfectiva.serie;
+            periodoTicket = clavePeriodoTicket(anio, serie);
+            const contadorAnterior =
+              contadorTicketsSnap && contadorTicketsSnap.exists()
+                ? Number(
+                    (contadorTicketsSnap.data() as Record<string, unknown>)[periodoTicket] || 0
+                  )
+                : 0;
+            correlativoTicket = Math.max(0, Math.trunc(contadorAnterior)) + 1;
+            const numeroTicket = formatearNumeroTicket(anio, serie, correlativoTicket);
+            const calcTicket = calcularDesgloseYTotalTicket(
+              params.ticket.lineas,
+              cfgEfectiva.preciosConIgi
+            );
+
+            ticketParaGuardar = {
+              envioId: nuevoIdGenerado,
+              envioReferencia: refFinal,
+              numero: numeroTicket,
+              serie,
+              anio,
+              correlativo: correlativoTicket,
+              fecha: ahoraTs,
+              lineas: calcTicket.lineas,
+              formaPago: String(params.ticket.formaPago || '').trim().slice(0, 60),
+              anchoPapel: params.ticket.anchoPapel === 58 ? 58 : 80,
+              totalCent: calcTicket.totalCent,
+              desgloseIgi: calcTicket.desgloseIgi,
+              atendidoPor: nombreUsuario,
+              creadoPor: uid,
+              creadoEn: serverTimestamp(),
+              actualizadoEn: serverTimestamp(),
+              impresiones: [],
+            };
+          }
 
           transaction.set(contadorRef, {
             ultimoId: nuevoIdGenerado,
@@ -1059,6 +1587,23 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
           });
 
           transaction.set(doc(db, 'envios', String(nuevoIdGenerado)), envioDocData);
+
+          if (ticketParaGuardar) {
+            if (contadorTicketsSnap && contadorTicketsSnap.exists()) {
+              transaction.update(contadorTicketsRef, {
+                [periodoTicket]: correlativoTicket,
+                ultimoPeriodo: periodoTicket,
+                actualizadoEn: serverTimestamp(),
+              });
+            } else {
+              transaction.set(contadorTicketsRef, {
+                [periodoTicket]: correlativoTicket,
+                ultimoPeriodo: periodoTicket,
+                actualizadoEn: serverTimestamp(),
+              });
+            }
+            transaction.set(doc(db, 'ticketsEnvio', String(nuevoIdGenerado)), ticketParaGuardar);
+          }
 
           for (const otroEnvio of otrosEnviosExistentes) {
             if (!esAdmin && otroEnvio.estado === 'Entregado') continue;
@@ -1116,16 +1661,28 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
             }
           }
 
+          aplicarEscriturasEntregasNacexEnTransaccion(transaction, escriturasEntregasNacex);
+
           return {
             nuevoId: nuevoIdGenerado,
             totalBultos: resumenNuevo.bultos.length,
             notaIncompleta: notaIncompletaEntrega,
             pedidosCompletados: pedidosCompletadosTx,
+            ticketCreado: ticketParaGuardar
+              ? {
+                  ...ticketParaGuardar,
+                  creadoEn: ahoraTs,
+                  actualizadoEn: ahoraTs,
+                }
+              : null,
           };
         });
 
         setSeleccionBultos([]);
         setEnvioDestinoParaAnadirId(null);
+        if (ticketCreado) {
+          setTicketRecienCreadoPreview(ticketCreado);
+        }
 
         if (esEntregaDirecta) {
           agregarToast({
@@ -1166,13 +1723,13 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
         throw new Error(mensaje);
       }
     },
-    [userProfile, envios, agregarToast, abrirDetalleEnvio]
+    [userProfile, envios, configTicket, agregarToast, abrirDetalleEnvio]
   );
 
   // --- ENVÍOS: Añadir más bultos a un envío existente ---
   const anadirBultosAEnvio = useCallback(
     async (envioId: number, items: SeleccionBultoItem[]) => {
-      if (!userProfile || userProfile.rol === 'nacex') {
+      if (!userProfile || userProfile.rol === 'nacex' || userProfile.rol === 'persona_envio') {
         throw new Error('No tienes permisos para modificar envíos.');
       }
       if (items.length === 0) {
@@ -1188,7 +1745,10 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
       );
 
       try {
-        const candidatosEnvioIds = await buscarEnvioIdsParaPedidos(todosPedidoIdsPre);
+        const [candidatosEnvioIds, preexistentesEntregas] = await Promise.all([
+          buscarEnvioIdsParaPedidos(todosPedidoIdsPre),
+          buscarEntregasNacexPorEnvioIds([envioId]),
+        ]);
 
         const agregados = await runTransaction(db, async (transaction) => {
           const envioRef = doc(db, 'envios', String(envioId));
@@ -1328,6 +1888,28 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
             importe: importeActualizadoEnvio,
           };
 
+          // Leer entregasNacex existentes y destino ANTES de escribir
+          const entregaDocIds = recopilarDocIdsEntregaNacex(
+            [envioActualizadoObj],
+            pedidosMapFinal,
+            preexistentesEntregas
+          );
+          const entregaSnaps = await Promise.all(
+            entregaDocIds.map((eid) => transaction.get(doc(db, 'entregasNacex', eid)))
+          );
+          const entregasExistentesMap = new Map<string, EntregaNacex>();
+          for (const s of entregaSnaps) {
+            if (s.exists()) {
+              entregasExistentesMap.set(s.id, { ...(s.data() as EntregaNacex), id: s.id });
+            }
+          }
+
+          const escriturasEntregasNacex = planificarSincronizacionEntregasNacex({
+            envios: [envioActualizadoObj],
+            pedidosMap: pedidosMapFinal,
+            existentesPorDocId: entregasExistentesMap,
+          });
+
           const enviosParaRecalculo: Envio[] = [
             envioActualizadoObj,
             ...otrosEnviosExistentes,
@@ -1372,6 +1954,8 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
             transaction.update(doc(db, 'pedidos', String(pid)), payloadPedido);
           }
 
+          aplicarEscriturasEntregasNacexEnTransaccion(transaction, escriturasEntregasNacex);
+
           return items.length;
         });
 
@@ -1402,7 +1986,7 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
   // --- ENVÍOS: Actualizar datos de un envío y sus bultos (sincronizando pedidos) ---
   const actualizarEnvio = useCallback(
     async (envioActualizado: Envio) => {
-      if (!userProfile || userProfile.rol === 'nacex') {
+      if (!userProfile || userProfile.rol === 'nacex' || userProfile.rol === 'persona_envio') {
         throw new Error('No tienes permisos para modificar envíos.');
       }
 
@@ -1507,7 +2091,10 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
             ...bultosLimpios.map((b) => b.pedidoId),
           ])
         );
-        const candidatosEnvioIds = await buscarEnvioIdsParaPedidos(pedidoIdsPre);
+        const [candidatosEnvioIds, preexistentesEntregas] = await Promise.all([
+          buscarEnvioIdsParaPedidos(pedidoIdsPre),
+          buscarEntregasNacexPorEnvioIds([envioActualizado.id]),
+        ]);
 
         await runTransaction(db, async (transaction) => {
           const envioRef = doc(db, 'envios', String(envioActualizado.id));
@@ -1613,6 +2200,28 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
             historialEstados: historialSerializado,
           };
 
+          // Leer entregasNacex ANTES de escribir
+          const entregaDocIds = recopilarDocIdsEntregaNacex(
+            [envioGuardadoObj],
+            pedidosMap,
+            preexistentesEntregas
+          );
+          const entregaSnaps = await Promise.all(
+            entregaDocIds.map((eid) => transaction.get(doc(db, 'entregasNacex', eid)))
+          );
+          const entregasExistentesMap = new Map<string, EntregaNacex>();
+          for (const s of entregaSnaps) {
+            if (s.exists()) {
+              entregasExistentesMap.set(s.id, { ...(s.data() as EntregaNacex), id: s.id });
+            }
+          }
+
+          const escriturasEntregasNacex = planificarSincronizacionEntregasNacex({
+            envios: [envioGuardadoObj],
+            pedidosMap,
+            existentesPorDocId: entregasExistentesMap,
+          });
+
           const enviosParaRecalculo: Envio[] = [
             envioGuardadoObj,
             ...otrosEnviosExistentes,
@@ -1659,6 +2268,8 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
               actualizadoEn: serverTimestamp(),
             });
           }
+
+          aplicarEscriturasEntregasNacexEnTransaccion(transaction, escriturasEntregasNacex);
         });
 
         agregarToast({
@@ -1682,7 +2293,7 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
   // --- ENVÍOS: Quitar un bulto y liberar su línea en el pedido de origen ---
   const quitarBultoDeEnvio = useCallback(
     async (envioId: number, numeroBulto: number) => {
-      if (!userProfile || userProfile.rol === 'nacex') {
+      if (!userProfile || userProfile.rol === 'nacex' || userProfile.rol === 'persona_envio') {
         throw new Error('No tienes permisos para modificar envíos.');
       }
 
@@ -1693,7 +2304,10 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
       );
 
       try {
-        const candidatosEnvioIds = await buscarEnvioIdsParaPedidos(pedidoIdsPre);
+        const [candidatosEnvioIds, preexistentesEntregas] = await Promise.all([
+          buscarEnvioIdsParaPedidos(pedidoIdsPre),
+          buscarEntregasNacexPorEnvioIds([envioId]),
+        ]);
 
         await runTransaction(db, async (transaction) => {
           const envioRef = doc(db, 'envios', String(envioId));
@@ -1816,6 +2430,28 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
             importe: nuevoImporteEnvio,
           };
 
+          // Leer entregasNacex ANTES de escribir
+          const entregaDocIds = recopilarDocIdsEntregaNacex(
+            [envioActualizadoObj],
+            pedidosMapFinal,
+            preexistentesEntregas
+          );
+          const entregaSnaps = await Promise.all(
+            entregaDocIds.map((eid) => transaction.get(doc(db, 'entregasNacex', eid)))
+          );
+          const entregasExistentesMap = new Map<string, EntregaNacex>();
+          for (const s of entregaSnaps) {
+            if (s.exists()) {
+              entregasExistentesMap.set(s.id, { ...(s.data() as EntregaNacex), id: s.id });
+            }
+          }
+
+          const escriturasEntregasNacex = planificarSincronizacionEntregasNacex({
+            envios: [envioActualizadoObj],
+            pedidosMap: pedidosMapFinal,
+            existentesPorDocId: entregasExistentesMap,
+          });
+
           const enviosParaRecalculo: Envio[] = [
             envioActualizadoObj,
             ...otrosEnviosExistentes,
@@ -1877,6 +2513,8 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
               });
             }
           }
+
+          aplicarEscriturasEntregasNacexEnTransaccion(transaction, escriturasEntregasNacex);
         });
 
         agregarToast({
@@ -1903,7 +2541,7 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
   // --- ENVÍOS: Cambio de estado masivo ---
   const cambiarEstadoMasivoEnvios = useCallback(
     async (ids: number[], nuevoEstado: EstadoEnvio) => {
-      if (!userProfile || userProfile.rol === 'nacex') return;
+      if (!userProfile || userProfile.rol === 'nacex' || userProfile.rol === 'persona_envio') return;
 
       const esAdmin = userProfile.rol === 'admin';
       const nombreUsuario = (userProfile.nombre || userProfile.usuario || 'Usuario')
@@ -1993,10 +2631,29 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
           await revertirEntregaEnvio(e.id, nombreUsuario, nuevoEstado);
         }
 
-        for (let i = 0; i < paraBatch.length; i += TAMANO_LOTE_FIRESTORE) {
-          const trozo = paraBatch.slice(i, i + TAMANO_LOTE_FIRESTORE);
-          const batch = writeBatch(db);
-          for (const e of trozo) {
+        if (paraBatch.length > 0) {
+          const preexistentesBatch = await buscarEntregasNacexPorEnvioIds(
+            paraBatch.map((e) => e.id)
+          );
+          const pedidosMapMemoria = new Map<number, Pedido>(pedidos.map((p) => [p.id, p]));
+          const escriturasEntregas = planificarSincronizacionEntregasNacex({
+            envios: paraBatch.map((e) => ({ ...e, estado: nuevoEstado })),
+            pedidosMap: pedidosMapMemoria,
+            existentesPorDocId: preexistentesBatch,
+          });
+
+          let batch = writeBatch(db);
+          let opsEnBatch = 0;
+
+          const flushIfNeeded = async () => {
+            if (opsEnBatch >= TAMANO_LOTE_FIRESTORE) {
+              await batch.commit();
+              batch = writeBatch(db);
+              opsEnBatch = 0;
+            }
+          };
+
+          for (const e of paraBatch) {
             const historialActualizado = serializarHistorialEnvio([
               ...(e.historialEstados || []),
               {
@@ -2010,8 +2667,19 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
               historialEstados: historialActualizado,
               actualizadoEn: serverTimestamp(),
             });
+            opsEnBatch++;
+            await flushIfNeeded();
           }
-          await batch.commit();
+
+          for (const op of escriturasEntregas) {
+            aplicarEscrituraEntregaNacexEnBatch(batch, op);
+            opsEnBatch++;
+            await flushIfNeeded();
+          }
+
+          if (opsEnBatch > 0) {
+            await batch.commit();
+          }
         }
 
         const pedidoIdsParaRecalcular = Array.from(
@@ -2049,7 +2717,7 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
         });
       }
     },
-    [envios, userProfile, agregarToast]
+    [envios, pedidos, userProfile, agregarToast]
   );
 
   // --- ENVÍOS: Eliminar envío (solo admin, libera todas las líneas y recalcula pedidos) ---
@@ -2065,7 +2733,10 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
       );
 
       try {
-        const candidatosEnvioIds = await buscarEnvioIdsParaPedidos(pedidoIdsPre);
+        const [candidatosEnvioIds, preexistentesEntregas] = await Promise.all([
+          buscarEnvioIdsParaPedidos(pedidoIdsPre),
+          buscarEntregasNacexPorEnvioIds([envioId]),
+        ]);
 
         await runTransaction(db, async (transaction) => {
           const envioRef = doc(db, 'envios', String(envioId));
@@ -2078,18 +2749,30 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
           );
           const otrosEnvioIds = candidatosEnvioIds.filter((eid) => eid !== envioId);
 
-          const [pedidoSnaps, otrosEnvioSnaps] = await Promise.all([
+          const preEntregaIds = Array.from(preexistentesEntregas.keys());
+
+          const [pedidoSnaps, otrosEnvioSnaps, entregaSnaps] = await Promise.all([
             Promise.all(
               pedidoIdsUnicos.map((pid) => transaction.get(doc(db, 'pedidos', String(pid))))
             ),
             Promise.all(
               otrosEnvioIds.map((eid) => transaction.get(doc(db, 'envios', String(eid))))
             ),
+            Promise.all(
+              preEntregaIds.map((eid) => transaction.get(doc(db, 'entregasNacex', eid)))
+            ),
           ]);
 
           const enviosRestantes: Envio[] = otrosEnvioSnaps
             .filter((s) => s.exists())
             .map((s) => s.data() as Envio);
+
+          const entregasExistentesMap = new Map<string, EntregaNacex>();
+          for (const s of entregaSnaps) {
+            if (s.exists()) {
+              entregasExistentesMap.set(s.id, { ...(s.data() as EntregaNacex), id: s.id });
+            }
+          }
 
           const pedidosMap = new Map<number, Pedido>();
           for (let i = 0; i < pedidoIdsUnicos.length; i++) {
@@ -2154,6 +2837,13 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
             });
           }
 
+          const escriturasEntregasNacex = planificarSincronizacionEntregasNacex({
+            envios: [],
+            pedidosMap: pedidosMapFinal,
+            existentesPorDocId: entregasExistentesMap,
+            envioIdsEliminados: [envioId],
+          });
+
           for (const act of actualizacionesPedidos) {
             transaction.update(doc(db, 'pedidos', String(act.id)), act.payload);
           }
@@ -2172,6 +2862,7 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
             }
           }
 
+          aplicarEscriturasEntregasNacexEnTransaccion(transaction, escriturasEntregasNacex);
           transaction.delete(envioRef);
         });
 
@@ -2268,6 +2959,8 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
         if (unionEnvioIds.length === 0) {
           await setDoc(doc(db, 'pedidos', docId), payload);
         } else {
+          const preexistentesEntregas = await buscarEntregasNacexPorEnvioIds(unionEnvioIds);
+
           await runTransaction(db, async (transaction) => {
             const envioSnaps = await Promise.all(
               unionEnvioIds.map((eid) => transaction.get(doc(db, 'envios', String(eid))))
@@ -2308,6 +3001,13 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
               lineasPayload.map((l) => [l.id, l])
             );
             const enviosActualesParaPedido: Envio[] = [];
+            const enviosActualizablesSync: Envio[] = [];
+            const updatesEnvios: Array<{
+              eid: number;
+              bultos: BultoEnvio[];
+              resumenPedidos: ResumenPedidoEnvio[];
+              importe: number;
+            }> = [];
 
             for (const envioData of enviosExistentes) {
               const eid = envioData.id;
@@ -2368,13 +3068,45 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
                 redondearImporte(envioData.importe) !== importeEnvioFinal;
 
               if (puedeActualizarEnvio && huboCambioEnEnvio) {
-                transaction.update(doc(db, 'envios', String(eid)), {
+                updatesEnvios.push({
+                  eid,
                   bultos: resumen.bultos,
                   resumenPedidos: resumen.resumenPedidos,
                   importe: importeEnvioFinal,
-                  actualizadoEn: serverTimestamp(),
                 });
+                enviosActualizablesSync.push(envioFinalObj);
               }
+            }
+
+            // Leer entregasNacex ANTES de escribir
+            const entregaDocIds = recopilarDocIdsEntregaNacex(
+              enviosActualizablesSync,
+              pedidosMap,
+              preexistentesEntregas
+            );
+            const entregaSnaps = await Promise.all(
+              entregaDocIds.map((eid) => transaction.get(doc(db, 'entregasNacex', eid)))
+            );
+            const entregasExistentesMap = new Map<string, EntregaNacex>();
+            for (const s of entregaSnaps) {
+              if (s.exists()) {
+                entregasExistentesMap.set(s.id, { ...(s.data() as EntregaNacex), id: s.id });
+              }
+            }
+
+            const escriturasEntregasNacex = planificarSincronizacionEntregasNacex({
+              envios: enviosActualizablesSync,
+              pedidosMap,
+              existentesPorDocId: entregasExistentesMap,
+            });
+
+            for (const upd of updatesEnvios) {
+              transaction.update(doc(db, 'envios', String(upd.eid)), {
+                bultos: upd.bultos,
+                resumenPedidos: upd.resumenPedidos,
+                importe: upd.importe,
+                actualizadoEn: serverTimestamp(),
+              });
             }
 
             const recalc = prepararActualizacionImputacionesPedido(
@@ -2389,6 +3121,7 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
             payload.personaEnvio = recalc.personaEnvio;
 
             transaction.set(doc(db, 'pedidos', docId), payload);
+            aplicarEscriturasEntregasNacexEnTransaccion(transaction, escriturasEntregasNacex);
           });
         }
 
@@ -2450,24 +3183,30 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
       try {
         const candidatosEnvioIds = await buscarEnvioIdsParaPedidos([id, ...supervivientesPre]);
+        const allEnvioIdsPreOuter = Array.from(
+          new Set([
+            ...enviosAfectadosIds,
+            ...enviosQueTocanPedido.map((e) => e.id),
+            ...candidatosEnvioIds,
+          ])
+        );
+        const preexistentesEntregas = await buscarEntregasNacexPorEnvioIds(allEnvioIdsPreOuter);
 
         await runTransaction(db, async (transaction) => {
           const pedidoRef = doc(db, 'pedidos', String(id));
-          const allEnvioIdsPre = Array.from(
-            new Set([
-              ...enviosAfectadosIds,
-              ...enviosQueTocanPedido.map((e) => e.id),
-              ...candidatosEnvioIds,
-            ])
-          );
+          const allEnvioIdsPre = allEnvioIdsPreOuter;
+          const preEntregaIds = Array.from(preexistentesEntregas.keys());
 
-          const [pedidoSnap, supervivienteSnaps, envioSnaps] = await Promise.all([
+          const [pedidoSnap, supervivienteSnaps, envioSnaps, entregaSnaps] = await Promise.all([
             transaction.get(pedidoRef),
             Promise.all(
               supervivientesPre.map((pid) => transaction.get(doc(db, 'pedidos', String(pid))))
             ),
             Promise.all(
               allEnvioIdsPre.map((eid) => transaction.get(doc(db, 'envios', String(eid))))
+            ),
+            Promise.all(
+              preEntregaIds.map((eid) => transaction.get(doc(db, 'entregasNacex', eid)))
             ),
           ]);
 
@@ -2482,6 +3221,13 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
           const enviosLeidos: Envio[] = envioSnaps
             .filter((s) => s.exists())
             .map((s) => s.data() as Envio);
+
+          const entregasExistentesMap = new Map<string, EntregaNacex>();
+          for (const s of entregaSnaps) {
+            if (s.exists()) {
+              entregasExistentesMap.set(s.id, { ...(s.data() as EntregaNacex), id: s.id });
+            }
+          }
 
           const pedidosSupervivientesMap = new Map<number, Pedido>();
           for (let i = 0; i < supervivientesPre.length; i++) {
@@ -2511,6 +3257,13 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
           }
 
           const enviosFinalesMap = new Map<number, Envio>();
+          const enviosModificadosUpdates: Array<{
+            eid: number;
+            bultos: BultoEnvio[];
+            resumenPedidos: ResumenPedidoEnvio[];
+            importe: number;
+          }> = [];
+          const enviosModificadosSync: Envio[] = [];
 
           for (const envioData of enviosLeidos) {
             const eid = envioData.id;
@@ -2533,17 +3286,33 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
               ? calcularSumaBultosEnvio(resumenFiltrado.bultos)
               : redondearImporte(envioData.importe);
 
-            enviosFinalesMap.set(eid, {
+            const envioActObj: Envio = {
               ...envioData,
               bultos: resumenFiltrado.bultos,
               resumenPedidos: resumenFiltrado.resumenPedidos,
               importe: importeEnvioFinal,
-            });
-
-            transaction.update(doc(db, 'envios', String(eid)), {
+            };
+            enviosFinalesMap.set(eid, envioActObj);
+            enviosModificadosSync.push(envioActObj);
+            enviosModificadosUpdates.push({
+              eid,
               bultos: resumenFiltrado.bultos,
               resumenPedidos: resumenFiltrado.resumenPedidos,
               importe: importeEnvioFinal,
+            });
+          }
+
+          const escriturasEntregasNacex = planificarSincronizacionEntregasNacex({
+            envios: enviosModificadosSync,
+            pedidosMap: pedidosSupervivientesMap,
+            existentesPorDocId: entregasExistentesMap,
+          });
+
+          for (const upd of enviosModificadosUpdates) {
+            transaction.update(doc(db, 'envios', String(upd.eid)), {
+              bultos: upd.bultos,
+              resumenPedidos: upd.resumenPedidos,
+              importe: upd.importe,
               actualizadoEn: serverTimestamp(),
             });
           }
@@ -2563,6 +3332,7 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
             });
           }
 
+          aplicarEscriturasEntregasNacexEnTransaccion(transaction, escriturasEntregasNacex);
           transaction.delete(pedidoRef);
         });
 
@@ -2668,7 +3438,7 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
       destinoId: number;
       lineasATrasladar: SolicitudTrasladoLinea[];
     }): Promise<ResultadoTraslado> => {
-      if (!userProfile || userProfile.rol === 'nacex') {
+      if (!userProfile || userProfile.rol === 'nacex' || userProfile.rol === 'persona_envio') {
         throw new Error('No tienes permisos para trasladar productos entre pedidos.');
       }
       if (origenId === destinoId) {
@@ -2696,13 +3466,15 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
       try {
         const candidatosEnvioIds = await buscarEnvioIdsParaPedidos([origenId, destinoId]);
+        const allPreEnvioIdsOuter = Array.from(
+          new Set([...posiblesEnvioIds, ...candidatosEnvioIds])
+        );
+        const preexistentesEntregas = await buscarEntregasNacexPorEnvioIds(allPreEnvioIdsOuter);
 
         const resultado = await runTransaction(db, async (transaction) => {
           const origenRef = doc(db, 'pedidos', String(origenId));
           const destinoRef = doc(db, 'pedidos', String(destinoId));
-          const allPreEnvioIds = Array.from(
-            new Set([...posiblesEnvioIds, ...candidatosEnvioIds])
-          );
+          const allPreEnvioIds = allPreEnvioIdsOuter;
 
           const [origenSnap, destinoSnap, ...envioSnapsIniciales] = await Promise.all([
             transaction.get(origenRef),
@@ -2972,6 +3744,7 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
           const enviosEnriquecidosParaRecalculo: Envio[] = [];
           const updatesEnvios: Array<{ id: number; bultos: BultoEnvio[]; resumenPedidos: ResumenPedidoEnvio[] }> = [];
+          const enviosSyncNacex: Envio[] = [];
 
           for (const [eid, envioObj] of enviosMap.entries()) {
             const origEnvio = enviosOriginalesSnapshot.get(eid) || envioObj;
@@ -2979,11 +3752,12 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
               { id: eid, bultos: renumerarBultos(envioObj.bultos || []) },
               pedidosMapFinal
             );
-            enviosEnriquecidosParaRecalculo.push({
+            const envioEnriquecido = {
               ...envioObj,
               bultos: res.bultos,
               resumenPedidos: res.resumenPedidos,
-            });
+            };
+            enviosEnriquecidosParaRecalculo.push(envioEnriquecido);
 
             const esModificadoDirecto = enviosModificados.has(eid);
             const puedeActualizar = esAdmin || origEnvio.estado !== 'Entregado';
@@ -2998,8 +3772,31 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
                 bultos: res.bultos,
                 resumenPedidos: res.resumenPedidos,
               });
+              enviosSyncNacex.push(envioEnriquecido);
             }
           }
+
+          // Leer entregasNacex ANTES de escribir
+          const entregaDocIds = recopilarDocIdsEntregaNacex(
+            enviosSyncNacex,
+            pedidosMapFinal,
+            preexistentesEntregas
+          );
+          const entregaSnaps = await Promise.all(
+            entregaDocIds.map((eid) => transaction.get(doc(db, 'entregasNacex', eid)))
+          );
+          const entregasExistentesMap = new Map<string, EntregaNacex>();
+          for (const s of entregaSnaps) {
+            if (s.exists()) {
+              entregasExistentesMap.set(s.id, { ...(s.data() as EntregaNacex), id: s.id });
+            }
+          }
+
+          const escriturasEntregasNacex = planificarSincronizacionEntregasNacex({
+            envios: enviosSyncNacex,
+            pedidosMap: pedidosMapFinal,
+            existentesPorDocId: entregasExistentesMap,
+          });
 
           const fechaTraslado = Timestamp.now();
           const entradaOrigen: HistorialTraslado = {
@@ -3061,6 +3858,8 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
               actualizadoEn: serverTimestamp(),
             });
           }
+
+          aplicarEscriturasEntregasNacexEnTransaccion(transaction, escriturasEntregasNacex);
 
           return {
             origenVacio: origenLineasFinales.length === 0,
@@ -3232,9 +4031,22 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
     limpiarFiltros,
     envios,
     cargandoEnvios,
+    entregasNacex,
+    cargandoEntregasNacex,
     envioSeleccionadoId,
     setEnvioSeleccionadoId,
     abrirDetalleEnvio,
+    filtroPendienteNacexEnvios,
+    setFiltroPendienteNacexEnvios,
+    abrirEnviosPendientesNacex,
+    configTicket,
+    ticketsEnvio,
+    ticketsPorEnvioId,
+    ticketRecienCreadoPreview,
+    cerrarTicketRecienCreadoPreview,
+    guardarConfigTicket,
+    guardarTicketEnvio,
+    registrarImpresionTicket,
     seleccionBultos,
     envioDestinoParaAnadirId,
     iniciarAnadirBultosAEnvio,

@@ -22,12 +22,15 @@ import { ModalGenerarEnvio } from '../components/ModalGenerarEnvio';
 import { useAuth } from '../context/AuthContext';
 import { usePedidos } from '../context/PedidosContext';
 import {
+  buscarBultoEnvioParaLinea,
   calcularTotalesPedido,
   formatearEstadoIncompletoPedido,
   formatearImporteEUR,
+  normalizarNombrePersona,
+  obtenerPersonaEfectivaBulto,
   obtenerPosicionBultoEnPedido,
 } from '../services/sincronizacion';
-import { ESTADOS_PEDIDO, EstadoPedido, Pedido } from '../types/pedido';
+import { ESTADOS_PEDIDO, EntregaNacex, EstadoPedido, Pedido } from '../types/pedido';
 import { generarReportePedidosPDF } from '../utils/pdf';
 import { formatearFechaHoraHistorial } from '../utils/fechas';
 
@@ -63,6 +66,8 @@ export const ListadoPedidosView: React.FC = () => {
   const { userProfile } = useAuth();
   const {
     pedidos,
+    envios,
+    entregasNacex,
     pedidosFiltrados,
     filtros,
     setFiltros,
@@ -81,6 +86,15 @@ export const ListadoPedidosView: React.FC = () => {
     limpiarSeleccionEnvio,
     agregarToast,
   } = usePedidos();
+
+  const mapaEntregasNacex = useMemo(() => {
+    const mapa = new Map<string, EntregaNacex>();
+    for (const d of entregasNacex) {
+      if (d.estado === 'Anulado') continue;
+      mapa.set(`${d.envioId}::${d.personaClave}::${d.pedidoId}`, d);
+    }
+    return mapa;
+  }, [entregasNacex]);
 
   const esAdmin = userProfile?.rol === 'admin';
   const [ordenCol, setOrdenCol] = useState<ColumnaOrden>('id');
@@ -758,6 +772,11 @@ export const ListadoPedidosView: React.FC = () => {
                                             linea.id,
                                             linea.producto
                                           );
+                                          const matchBultoNacex = buscarBultoEnvioParaLinea(
+                                            envios,
+                                            linea,
+                                            pedido.id
+                                          );
 
                                           return (
                                             <li
@@ -816,6 +835,55 @@ export const ListadoPedidosView: React.FC = () => {
                                                     <span>En envío #{linea.envioId}</span>
                                                   </button>
                                                 )}
+                                                {(() => {
+                                                  if (!matchBultoNacex) return null;
+                                                  const personaNacexBulto =
+                                                    obtenerPersonaEfectivaBulto(
+                                                      matchBultoNacex.bulto ?? {},
+                                                      matchBultoNacex.envio
+                                                    );
+                                                  const clavePersonaNacex = personaNacexBulto
+                                                    ? normalizarNombrePersona(personaNacexBulto)
+                                                    : '';
+                                                  const docEntregaNacex = clavePersonaNacex
+                                                    ? mapaEntregasNacex.get(
+                                                        `${matchBultoNacex.envio.id}::${clavePersonaNacex}::${pedido.id}`
+                                                      )
+                                                    : undefined;
+                                                  if (docEntregaNacex?.estado === 'Entregado') {
+                                                    return (
+                                                      <span className="inline-flex shrink-0 items-center gap-1 rounded-md border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-700 dark:border-emerald-800/80 dark:bg-emerald-950/60 dark:text-emerald-300">
+                                                        <CheckCircle2
+                                                          className="h-3 w-3 shrink-0"
+                                                          aria-hidden="true"
+                                                        />
+                                                        <span>
+                                                          Entregado a Nacex por{' '}
+                                                          {docEntregaNacex.entregadoANacexPor ||
+                                                            personaNacexBulto ||
+                                                            'Persona'}
+                                                          {docEntregaNacex.entregadoANacexEn
+                                                            ? ` (${formatearFechaHoraHistorial(
+                                                                docEntregaNacex.entregadoANacexEn
+                                                              )})`
+                                                            : ''}
+                                                        </span>
+                                                      </span>
+                                                    );
+                                                  }
+                                                  if (
+                                                    docEntregaNacex?.estado === 'Pendiente' ||
+                                                    (matchBultoNacex.envio.estado === 'Enviado' &&
+                                                      personaNacexBulto)
+                                                  ) {
+                                                    return (
+                                                      <span className="inline-flex shrink-0 items-center rounded-md border border-orange-300 bg-orange-50 px-2 py-0.5 text-[11px] font-semibold text-orange-800 dark:border-orange-800/80 dark:bg-orange-950/60 dark:text-orange-300">
+                                                        Pendiente de entregar a Nacex
+                                                      </span>
+                                                    );
+                                                  }
+                                                  return null;
+                                                })()}
                                               </div>
                                               <span className="shrink-0 font-mono font-semibold text-slate-600 tabular-nums dark:text-slate-300">
                                                 {linea.cantidad} ud{linea.cantidad === 1 ? '' : 's'}.

@@ -17,6 +17,7 @@ import {
   Package,
   Plus,
   Printer,
+  Receipt,
   Save,
   Search,
   SlidersHorizontal,
@@ -28,6 +29,7 @@ import { EstadoBadge } from '../components/EstadoBadge';
 import { EstadoVacio } from '../components/EstadoVacio';
 import { ModalConfirmacion } from '../components/ModalConfirmacion';
 import { ModalEtiquetasBultos } from '../components/ModalEtiquetasBultos';
+import { ModalTicketEnvio } from '../components/ModalTicketEnvio';
 import { useAuth } from '../context/AuthContext';
 import { obtenerFechaLocalHoy, usePedidos } from '../context/PedidosContext';
 import {
@@ -35,17 +37,37 @@ import {
   calcularSumaBultosEnvio,
   esEnvioEntregadoParcialmente,
   esEnvioIncompleto,
+  esEnvioPendienteEntregaANacex,
   formatearImporteEUR,
+  normalizarNombrePersona,
   obtenerPersonaEfectivaBulto,
   obtenerPersonasUnicasEnvio,
   obtenerResumenesIncompletosEnvio,
   redondearImporte,
+  resumenEntregaANacexEnvio,
   tieneImportePropioBulto,
 } from '../services/sincronizacion';
-import { BultoEnvio, ESTADOS_ENVIO, Envio, EstadoEnvio } from '../types/pedido';
+import {
+  MAX_LINEAS_TICKET,
+  calcularDesgloseYTotalTicket,
+  centimosAEuros,
+  crearLineaTicketDesdeEntrada,
+  formatearImporteTicket,
+} from '../services/tickets';
+import {
+  AnchoPapelTicket,
+  BultoEnvio,
+  ESTADOS_ENVIO,
+  EntregaNacex,
+  Envio,
+  EstadoEnvio,
+  FORMAS_PAGO_TICKET,
+  LineaTicketEnvio,
+} from '../types/pedido';
 import { exportarEnviosExcel } from '../utils/excel';
 import { formatearFechaHoraHistorial } from '../utils/fechas';
 import { generarReporteEnviosPDF } from '../utils/pdf';
+import { ticketEnvioADatosVista } from '../utils/ticketImpresion';
 
 type ColumnaOrdenEnvio =
   | 'id'
@@ -92,16 +114,23 @@ export const EnviosView: React.FC = () => {
   const {
     pedidos,
     envios,
+    entregasNacex,
     cargandoEnvios,
     envioSeleccionadoId,
     setEnvioSeleccionadoId,
+    setVista,
+    filtroPendienteNacexEnvios,
+    setFiltroPendienteNacexEnvios,
     abrirDetallePedido,
     iniciarAnadirBultosAEnvio,
     actualizarEnvio,
     quitarBultoDeEnvio,
     cambiarEstadoMasivoEnvios,
     eliminarEnvio,
-    setVista,
+    configTicket,
+    ticketsPorEnvioId,
+    guardarTicketEnvio,
+    registrarImpresionTicket,
     agregarToast,
   } = usePedidos();
 
@@ -145,8 +174,34 @@ export const EnviosView: React.FC = () => {
   const [bultoAQuitar, setBultoAQuitar] = useState<BultoEnvio | null>(null);
   const [quitandoBulto, setQuitandoBulto] = useState(false);
 
+  // Estado de ticket del envío actual
+  const ticketActual = envioActual ? ticketsPorEnvioId.get(envioActual.id) || null : null;
+  const [modalTicketAbierto, setModalTicketAbierto] = useState(false);
+  const [editandoTicket, setEditandoTicket] = useState(false);
+  const [guardandoTicket, setGuardandoTicket] = useState(false);
+  const [ticketFormaPagoEdit, setTicketFormaPagoEdit] = useState('');
+  const [ticketAnchoEdit, setTicketAnchoEdit] = useState<AnchoPapelTicket>(
+    configTicket.anchoPapelDefecto
+  );
+  const [ticketFilasEdit, setTicketFilasEdit] = useState<
+    Array<{
+      key: string;
+      manual: boolean;
+      pedidoId?: number;
+      numeroBultoPedido?: number;
+      totalBultosPedido?: number;
+      descripcion: string;
+      unidades: string;
+      precio: string;
+      descuento: string;
+      tipoIgi: number;
+    }>
+  >([]);
+
   useEffect(() => {
     setBultosPersonalizadosAbiertos(new Set());
+    setEditandoTicket(false);
+    setModalTicketAbierto(false);
   }, [envioSeleccionadoId]);
 
   useEffect(() => {
@@ -180,6 +235,15 @@ export const EnviosView: React.FC = () => {
     [pedidos]
   );
 
+  const mapaEntregasNacex = useMemo(() => {
+    const mapa = new Map<string, EntregaNacex>();
+    for (const d of entregasNacex) {
+      if (d.estado === 'Anulado') continue;
+      mapa.set(`${d.envioId}::${d.personaClave}::${d.pedidoId}`, d);
+    }
+    return mapa;
+  }, [entregasNacex]);
+
   // KPIs globales sobre todos los envíos
   const kpis = useMemo(() => {
     const conteoPorEstado: Record<EstadoEnvio, number> = {
@@ -206,6 +270,7 @@ export const EnviosView: React.FC = () => {
     const q = busqueda.trim().toLowerCase();
     return envios.filter((e) => {
       if (filtroEstado !== 'Todos' && e.estado !== filtroEstado) return false;
+      if (filtroPendienteNacexEnvios && !esEnvioPendienteEntregaANacex(e, entregasNacex)) return false;
       if (fechaDesde && (e.fecha || '') < fechaDesde) return false;
       if (fechaHasta && (e.fecha || '') > fechaHasta) return false;
 
@@ -226,7 +291,15 @@ export const EnviosView: React.FC = () => {
       }
       return true;
     });
-  }, [envios, busqueda, filtroEstado, fechaDesde, fechaHasta]);
+  }, [
+    envios,
+    entregasNacex,
+    busqueda,
+    filtroEstado,
+    filtroPendienteNacexEnvios,
+    fechaDesde,
+    fechaHasta,
+  ]);
 
   const enviosOrdenados = useMemo(() => {
     const copia = [...enviosFiltrados];
@@ -326,24 +399,30 @@ export const EnviosView: React.FC = () => {
   const limpiarFiltros = () => {
     setBusqueda('');
     setFiltroEstado('Todos');
+    setFiltroPendienteNacexEnvios(false);
     setFechaDesde('');
     setFechaHasta('');
     setPagina(1);
   };
 
   const hayFiltrosActivos =
-    busqueda !== '' || filtroEstado !== 'Todos' || fechaDesde !== '' || fechaHasta !== '';
+    busqueda !== '' ||
+    filtroEstado !== 'Todos' ||
+    filtroPendienteNacexEnvios ||
+    fechaDesde !== '' ||
+    fechaHasta !== '';
 
   const subtituloExportacion = useMemo(() => {
     const partes: string[] = [];
     if (busqueda.trim()) partes.push(`Búsqueda: "${busqueda.trim()}"`);
     if (filtroEstado !== 'Todos') partes.push(`Estado: ${filtroEstado}`);
+    if (filtroPendienteNacexEnvios) partes.push('Pendientes de entregar a Nacex');
     if (fechaDesde) partes.push(`Desde: ${fechaDesde}`);
     if (fechaHasta) partes.push(`Hasta: ${fechaHasta}`);
     return partes.length > 0
       ? `Filtros: ${partes.join(' · ')}`
       : 'Sin filtros activos (todos los envíos)';
-  }, [busqueda, filtroEstado, fechaDesde, fechaHasta]);
+  }, [busqueda, filtroEstado, filtroPendienteNacexEnvios, fechaDesde, fechaHasta]);
 
   // =====================================================================
   // SUBVISTA: DETALLE Y EDICIÓN DE UN ENVÍO
@@ -428,6 +507,11 @@ export const EnviosView: React.FC = () => {
         impFinal = redondearImporte(imp);
       }
 
+      const bultosLimpios = formBultos.map((b) => ({
+        ...b,
+        ...(b.personaEnvio?.trim() ? { personaEnvio: b.personaEnvio.trim().slice(0, 120) } : {}),
+      }));
+
       setGuardandoDetalle(true);
       try {
         await actualizarEnvio({
@@ -438,10 +522,7 @@ export const EnviosView: React.FC = () => {
           calcularImporteDesdeBultos: formCalcularDesdeBultos,
           fecha: formFecha.trim() || obtenerFechaLocalHoy(),
           estado: formEstado,
-          bultos: formBultos.map((b) => ({
-            ...b,
-            ...(b.personaEnvio?.trim() ? { personaEnvio: b.personaEnvio.trim().slice(0, 120) } : {}),
-          })),
+          bultos: bultosLimpios,
         });
       } catch {
         // El error ya fue mostrado en toast por actualizarEnvio
@@ -488,6 +569,49 @@ export const EnviosView: React.FC = () => {
                   Envío #{envioActual.id}
                 </h2>
                 <EstadoBadge estado={envioActual.estado} compacto />
+                {(() => {
+                  const resNacexDetalle = resumenEntregaANacexEnvio(
+                    envioActual.id,
+                    entregasNacex,
+                    envioActual.estado
+                  );
+                  if (resNacexDetalle.entregadoCompleto) {
+                    const unica =
+                      resNacexDetalle.entregas.length === 1 ? resNacexDetalle.entregas[0] : null;
+                    return (
+                      <span className="inline-flex items-center gap-1 rounded-md border border-emerald-200 bg-emerald-50 px-2.5 py-0.5 text-[11px] font-bold text-emerald-700 dark:border-emerald-800/80 dark:bg-emerald-950/60 dark:text-emerald-300">
+                        <CheckCircle2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                        <span>
+                          {unica
+                            ? `Entregado a Nacex por ${unica.por}${
+                                unica.fecha
+                                  ? ` el ${formatearFechaHoraHistorial(unica.fecha)}`
+                                  : ''
+                              }`
+                            : `Entregado a Nacex (${resNacexDetalle.entregados}/${resNacexDetalle.totalDocs})`}
+                        </span>
+                      </span>
+                    );
+                  }
+                  if (resNacexDetalle.entregadoParcial) {
+                    return (
+                      <span className="inline-flex items-center gap-1 rounded-md border border-orange-300 bg-orange-50 px-2.5 py-0.5 text-[11px] font-bold text-orange-800 dark:border-orange-800/80 dark:bg-orange-950/60 dark:text-orange-300">
+                        <span>
+                          Entrega a Nacex parcial ({resNacexDetalle.entregados}/
+                          {resNacexDetalle.totalDocs})
+                        </span>
+                      </span>
+                    );
+                  }
+                  if (resNacexDetalle.pendiente) {
+                    return (
+                      <span className="inline-flex items-center gap-1 rounded-md border border-orange-300 bg-orange-50 px-2.5 py-0.5 text-[11px] font-bold text-orange-800 dark:border-orange-800/80 dark:bg-orange-950/60 dark:text-orange-300">
+                        <span>Pendiente de entregar a Nacex</span>
+                      </span>
+                    );
+                  }
+                  return null;
+                })()}
                 {esEnvioEntregadoParcialmente(envioActual) && (
                   <span className="inline-flex items-center gap-1 rounded-md border border-orange-300 bg-orange-50 px-2.5 py-0.5 text-xs font-bold text-orange-800 dark:border-orange-800/80 dark:bg-orange-950/60 dark:text-orange-300">
                     <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
@@ -640,6 +764,14 @@ export const EnviosView: React.FC = () => {
                 onChange={(e) => setFormPersona(e.target.value)}
                 className="mt-1 w-full rounded-lg border border-red-300 bg-white px-3 py-2 text-sm font-bold text-red-700 focus:border-red-500 focus:outline-none disabled:opacity-60 dark:border-red-800/80 dark:bg-slate-800 dark:text-red-400"
               />
+              {formBultos.some(
+                (b) => !obtenerPersonaEfectivaBulto(b, { personaEnvio: formPersona })
+              ) && (
+                <p className="mt-1.5 flex items-center gap-1 text-[11px] font-medium text-amber-700 dark:text-amber-300">
+                  <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <span>Sin Persona de envío, nadie podrá confirmar la entrega a Nacex.</span>
+                </p>
+              )}
             </div>
           </div>
 
@@ -847,6 +979,52 @@ export const EnviosView: React.FC = () => {
                               </span>
                             </span>
                           )}
+                          {(() => {
+                            const clavePersona = personaEfectiva
+                              ? normalizarNombrePersona(personaEfectiva)
+                              : '';
+                            const docEntregaNacex = clavePersona
+                              ? mapaEntregasNacex.get(
+                                  `${envioActual.id}::${clavePersona}::${bulto.pedidoId}`
+                                )
+                              : undefined;
+                            if (docEntregaNacex?.estado === 'Entregado') {
+                              return (
+                                <span className="inline-flex items-center gap-1 rounded bg-emerald-50 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300">
+                                  <CheckCircle2 className="h-3 w-3 shrink-0" aria-hidden="true" />
+                                  <span>
+                                    Entregado a Nacex por{' '}
+                                    {docEntregaNacex.entregadoANacexPor ||
+                                      personaEfectiva ||
+                                      'Persona'}
+                                    {docEntregaNacex.entregadoANacexEn
+                                      ? ` · ${formatearFechaHoraHistorial(
+                                          docEntregaNacex.entregadoANacexEn
+                                        )}`
+                                      : ''}
+                                  </span>
+                                </span>
+                              );
+                            }
+                            if (
+                              docEntregaNacex?.estado === 'Pendiente' ||
+                              (envioActual.estado === 'Enviado' && personaEfectiva)
+                            ) {
+                              return (
+                                <>
+                                  <span className="inline-flex items-center rounded bg-orange-50 px-1.5 py-0.5 text-[10px] font-semibold text-orange-800 dark:bg-orange-950/60 dark:text-orange-300">
+                                    Pendiente de entregar a Nacex
+                                  </span>
+                                  {docEntregaNacex?.modificadoTrasEntrega && (
+                                    <span className="inline-flex items-center rounded border border-amber-300 bg-amber-50 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800 dark:border-amber-800/80 dark:bg-amber-950/60 dark:text-amber-300">
+                                      Actualizado
+                                    </span>
+                                  )}
+                                </>
+                              );
+                            }
+                            return null;
+                          })()}
                           {tienePersonalizado && (
                             <span className="rounded bg-red-50 px-1.5 py-0.5 text-[10px] font-semibold text-red-700 dark:bg-red-950/60 dark:text-red-300">
                               Personalizado
@@ -965,6 +1143,432 @@ export const EnviosView: React.FC = () => {
           )}
         </section>
 
+        {/* Ticket de envío */}
+        <section className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h3 className="flex items-center gap-2 text-base font-semibold text-slate-900 dark:text-slate-100">
+                <Receipt className="h-4 w-4 text-slate-500" aria-hidden="true" />
+                <span>Ticket</span>
+              </h3>
+              {ticketActual ? (
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Ticket Nº <span className="font-mono font-bold">{ticketActual.numero}</span> ·
+                  Total{' '}
+                  <span className="font-mono font-bold text-slate-800 dark:text-slate-200">
+                    {formatearImporteTicket(ticketActual.totalCent)} €
+                  </span>{' '}
+                  ·{' '}
+                  {ticketActual.impresiones.length === 0
+                    ? 'Sin imprimir aún'
+                    : `${ticketActual.impresiones.length} ${
+                        ticketActual.impresiones.length === 1 ? 'impresión' : 'impresiones'
+                      }`}
+                </p>
+              ) : (
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Este envío no tiene ticket térmico generado todavía.
+                </p>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {ticketActual && (
+                <button
+                  type="button"
+                  onClick={() => setModalTicketAbierto(true)}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-2 text-xs font-semibold text-white hover:bg-slate-800 dark:bg-blue-600 dark:hover:bg-blue-700"
+                >
+                  <Printer className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Ver / imprimir ticket</span>
+                </button>
+              )}
+              {!soloLecturaOperador && !editandoTicket && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const igiDef = configTicket.tiposIgi.includes(4.5)
+                      ? 4.5
+                      : configTicket.tiposIgi[0] ?? 4.5;
+                    if (ticketActual) {
+                      setTicketFormaPagoEdit(ticketActual.formaPago || '');
+                      setTicketAnchoEdit(ticketActual.anchoPapel === 58 ? 58 : 80);
+                      setTicketFilasEdit(
+                        ticketActual.lineas.map((l, idx) => ({
+                          key: `t-${idx}-${l.pedidoId || 'm'}`,
+                          manual: l.manual,
+                          pedidoId: l.pedidoId,
+                          numeroBultoPedido: l.numeroBultoPedido,
+                          totalBultosPedido: l.totalBultosPedido,
+                          descripcion: l.descripcion,
+                          unidades: String(l.unidades),
+                          precio: centimosAEuros(l.precioCent).toFixed(2),
+                          descuento: l.descuento ? String(l.descuento) : '',
+                          tipoIgi: l.tipoIgi,
+                        }))
+                      );
+                    } else {
+                      setTicketFormaPagoEdit('');
+                      setTicketAnchoEdit(configTicket.anchoPapelDefecto);
+                      setTicketFilasEdit(
+                        (envioActual.bultos || []).slice(0, MAX_LINEAS_TICKET).map((b, idx) => ({
+                          key: `b-${idx}-${b.pedidoId}`,
+                          manual: false,
+                          pedidoId: b.pedidoId,
+                          numeroBultoPedido: b.numeroBultoPedido,
+                          totalBultosPedido: b.totalBultosPedido,
+                          descripcion: b.producto,
+                          unidades: String(b.cantidad),
+                          precio: tieneImportePropioBulto(b) ? String(b.importe) : '',
+                          descuento: '',
+                          tipoIgi: igiDef,
+                        }))
+                      );
+                    }
+                    setEditandoTicket(true);
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+                >
+                  <Edit3 className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>{ticketActual ? 'Editar importes / líneas' : 'Crear ticket'}</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          {editandoTicket && !soloLecturaOperador ? (
+            <div className="mt-4 space-y-3 rounded-xl border border-slate-200 bg-slate-50/70 p-4 dark:border-slate-700 dark:bg-slate-800/40">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-slate-700 dark:text-slate-200">
+                  Edición de artículos del ticket ({ticketFilasEdit.length}/{MAX_LINEAS_TICKET})
+                </span>
+                <button
+                  type="button"
+                  disabled={ticketFilasEdit.length >= MAX_LINEAS_TICKET}
+                  onClick={() => {
+                    const igiDef = configTicket.tiposIgi.includes(4.5)
+                      ? 4.5
+                      : configTicket.tiposIgi[0] ?? 4.5;
+                    setTicketFilasEdit((prev) => [
+                      ...prev,
+                      {
+                        key: `m-${Date.now()}`,
+                        manual: true,
+                        descripcion: '',
+                        unidades: '1',
+                        precio: '',
+                        descuento: '',
+                        tipoIgi: igiDef,
+                      },
+                    ]);
+                  }}
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                >
+                  <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Añadir línea manual</span>
+                </button>
+              </div>
+
+              <div className="space-y-2">
+                {ticketFilasEdit.map((fila) => (
+                  <div
+                    key={fila.key}
+                    className="grid grid-cols-1 gap-2 rounded-lg border border-slate-200 bg-white p-2.5 text-xs sm:grid-cols-12 dark:border-slate-700 dark:bg-slate-900"
+                  >
+                    <div className="sm:col-span-5">
+                      <input
+                        type="text"
+                        maxLength={200}
+                        value={fila.descripcion}
+                        onChange={(e) =>
+                          setTicketFilasEdit((prev) =>
+                            prev.map((f) =>
+                              f.key === fila.key ? { ...f, descripcion: e.target.value } : f
+                            )
+                          )
+                        }
+                        placeholder="Descripción"
+                        className="w-full rounded border border-slate-200 bg-white px-2 py-1 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+                      />
+                    </div>
+                    <div className="sm:col-span-2">
+                      <input
+                        type="number"
+                        step="0.01"
+                        min="0.01"
+                        value={fila.unidades}
+                        onChange={(e) =>
+                          setTicketFilasEdit((prev) =>
+                            prev.map((f) =>
+                              f.key === fila.key ? { ...f, unidades: e.target.value } : f
+                            )
+                          )
+                        }
+                        placeholder="Ud."
+                        className="w-full rounded border border-slate-200 bg-white px-2 py-1 font-mono text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+                      />
+                    </div>
+                    <div className="sm:col-span-2">
+                      <input
+                        type="number"
+                        step="0.01"
+                        min="0"
+                        value={fila.precio}
+                        onChange={(e) =>
+                          setTicketFilasEdit((prev) =>
+                            prev.map((f) =>
+                              f.key === fila.key ? { ...f, precio: e.target.value } : f
+                            )
+                          )
+                        }
+                        placeholder="Precio *"
+                        className="w-full rounded border border-slate-200 bg-white px-2 py-1 font-mono text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+                      />
+                    </div>
+                    <div className="sm:col-span-1">
+                      <input
+                        type="number"
+                        step="0.1"
+                        min="0"
+                        max="100"
+                        value={fila.descuento}
+                        onChange={(e) =>
+                          setTicketFilasEdit((prev) =>
+                            prev.map((f) =>
+                              f.key === fila.key ? { ...f, descuento: e.target.value } : f
+                            )
+                          )
+                        }
+                        placeholder="%D"
+                        className="w-full rounded border border-slate-200 bg-white px-1.5 py-1 font-mono text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+                      />
+                    </div>
+                    <div className="flex items-center gap-1.5 sm:col-span-2">
+                      <select
+                        value={fila.tipoIgi}
+                        onChange={(e) =>
+                          setTicketFilasEdit((prev) =>
+                            prev.map((f) =>
+                              f.key === fila.key
+                                ? { ...f, tipoIgi: Number(e.target.value) }
+                                : f
+                            )
+                          )
+                        }
+                        className="w-full rounded border border-slate-200 bg-white px-1.5 py-1 font-mono text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+                      >
+                        {configTicket.tiposIgi.map((t) => (
+                          <option key={t} value={t}>
+                            {String(t).replace('.', ',')}%
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setTicketFilasEdit((prev) => prev.filter((f) => f.key !== fila.key))
+                        }
+                        aria-label="Quitar fila del ticket"
+                        className="rounded p-1 text-slate-400 hover:text-red-600"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                    Forma de pago
+                  </label>
+                  <select
+                    value={ticketFormaPagoEdit}
+                    onChange={(e) => setTicketFormaPagoEdit(e.target.value)}
+                    className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                  >
+                    {FORMAS_PAGO_TICKET.map((fp) => (
+                      <option key={fp.valor} value={fp.valor}>
+                        {fp.etiqueta}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                    Ancho del papel
+                  </label>
+                  <select
+                    value={ticketAnchoEdit}
+                    onChange={(e) =>
+                      setTicketAnchoEdit(Number(e.target.value) === 58 ? 58 : 80)
+                    }
+                    className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                  >
+                    <option value={80}>80 mm</option>
+                    <option value={58}>58 mm</option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  disabled={guardandoTicket}
+                  onClick={() => setEditandoTicket(false)}
+                  className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="button"
+                  disabled={guardandoTicket || ticketFilasEdit.length === 0}
+                  onClick={() => {
+                    void (async () => {
+                      const lineasFinales: LineaTicketEnvio[] = [];
+                      for (const fila of ticketFilasEdit) {
+                        const uds = Number(fila.unidades.replace(',', '.'));
+                        const precioTxt = fila.precio.trim().replace(',', '.');
+                        const precio = precioTxt === '' ? Number.NaN : Number(precioTxt);
+                        const dto = fila.descuento.trim()
+                          ? Number(fila.descuento.replace(',', '.'))
+                          : 0;
+                        if (
+                          !fila.descripcion.trim() ||
+                          !Number.isFinite(uds) ||
+                          uds <= 0 ||
+                          precioTxt === '' ||
+                          !Number.isFinite(precio) ||
+                          precio < 0 ||
+                          !Number.isFinite(dto) ||
+                          dto < 0 ||
+                          dto > 100
+                        ) {
+                          agregarToast({
+                            tipo: 'error',
+                            titulo: 'Datos incompletos en el ticket',
+                            descripcion:
+                              'Verifica descripción, unidades > 0 y precio obligatorio (>= 0) en todas las filas.',
+                          });
+                          return;
+                        }
+                        lineasFinales.push(
+                          crearLineaTicketDesdeEntrada({
+                            descripcion: fila.descripcion,
+                            pedidoId: fila.pedidoId,
+                            numeroBultoPedido: fila.numeroBultoPedido,
+                            totalBultosPedido: fila.totalBultosPedido,
+                            unidades: uds,
+                            precioUnitarioEuros: precio,
+                            descuento: dto,
+                            tipoIgi: fila.tipoIgi,
+                            manual: fila.manual,
+                          })
+                        );
+                      }
+                      const calc = calcularDesgloseYTotalTicket(
+                        lineasFinales,
+                        configTicket.preciosConIgi
+                      );
+                      setGuardandoTicket(true);
+                      try {
+                        await guardarTicketEnvio({
+                          envioId: envioActual.id,
+                          envioReferencia: envioActual.referencia,
+                          lineas: calc.lineas,
+                          formaPago: ticketFormaPagoEdit,
+                          anchoPapel: ticketAnchoEdit,
+                        });
+                        setEditandoTicket(false);
+                      } finally {
+                        setGuardandoTicket(false);
+                      }
+                    })();
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
+                >
+                  {guardandoTicket ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                  ) : (
+                    <Save className="h-3.5 w-3.5" aria-hidden="true" />
+                  )}
+                  <span>Guardar ticket</span>
+                </button>
+              </div>
+            </div>
+          ) : (
+            ticketActual && (
+              <div className="mt-3 space-y-3">
+                <ul className="divide-y divide-slate-100 rounded-lg border border-slate-200 text-xs dark:divide-slate-800 dark:border-slate-800">
+                  {ticketActual.lineas.map((l, i) => (
+                    <li
+                      key={i}
+                      className="flex flex-wrap items-center justify-between gap-2 px-3 py-2"
+                    >
+                      <div className="min-w-0">
+                        <span className="font-medium text-slate-900 dark:text-slate-100">
+                          {l.descripcion}
+                        </span>
+                        {!l.manual && l.pedidoId && (
+                          <span className="ml-2 font-mono text-[11px] text-slate-500">
+                            (Ped. #{l.pedidoId}
+                            {l.numeroBultoPedido && l.totalBultosPedido
+                              ? ` · Bulto ${l.numeroBultoPedido}/${l.totalBultosPedido}`
+                              : ''}
+                            )
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-3 font-mono tabular-nums">
+                        <span className="text-slate-500">
+                          {l.unidades} × {formatearImporteTicket(l.precioCent)} €
+                          {l.descuento > 0 ? ` (-${l.descuento}%)` : ''} · IGI {l.tipoIgi}%
+                        </span>
+                        <span className="font-bold text-slate-900 dark:text-slate-100">
+                          {formatearImporteTicket(l.importeCent)} €
+                        </span>
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+
+                {ticketActual.impresiones.length > 0 && (
+                  <div>
+                    <p className="mb-1.5 text-[11px] font-semibold text-slate-600 dark:text-slate-400">
+                      Historial de impresiones ({ticketActual.impresiones.length})
+                    </p>
+                    <ul className="space-y-1 text-xs">
+                      {ticketActual.impresiones.map((imp, idx) => (
+                        <li
+                          key={idx}
+                          className="flex flex-wrap items-center justify-between gap-2 rounded bg-slate-50 px-2.5 py-1.5 dark:bg-slate-800/50"
+                        >
+                          <span className="text-slate-700 dark:text-slate-300">
+                            {imp.usuario} · {imp.anchoPapel} mm{' '}
+                            <span
+                              className={`ml-1 rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                                imp.copia
+                                  ? 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300'
+                                  : 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300'
+                              }`}
+                            >
+                              {imp.copia ? 'Copia' : 'Original'}
+                            </span>
+                          </span>
+                          <span className="font-mono text-[11px] text-slate-500 tabular-nums">
+                            {formatearFechaHoraHistorial(imp.fecha)}
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+              </div>
+            )
+          )}
+        </section>
+
         {/* Historial de estados */}
         <section className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
           <h3 className="mb-3 text-base font-semibold text-slate-900 dark:text-slate-100">
@@ -1010,6 +1614,18 @@ export const EnviosView: React.FC = () => {
         <ModalEtiquetasBultos
           envios={etiquetasEnvios}
           onCerrar={() => setEtiquetasEnvios(null)}
+        />
+
+        <ModalTicketEnvio
+          abierto={modalTicketAbierto && ticketActual !== null}
+          datos={ticketActual ? ticketEnvioADatosVista(ticketActual) : null}
+          configTicket={configTicket}
+          onCerrar={() => setModalTicketAbierto(false)}
+          onRegistrarImpresion={
+            ticketActual
+              ? (anchoPapel) => registrarImpresionTicket(ticketActual.envioId, anchoPapel)
+              : undefined
+          }
         />
 
         <ModalConfirmacion
@@ -1175,6 +1791,23 @@ export const EnviosView: React.FC = () => {
 
         <div className="mt-3 flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 pt-3 dark:border-slate-800">
           <div className="flex flex-wrap items-center gap-3">
+            <button
+              type="button"
+              onClick={() => {
+                setFiltroPendienteNacexEnvios((prev) => !prev);
+                setPagina(1);
+              }}
+              aria-pressed={filtroPendienteNacexEnvios}
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition-colors ${
+                filtroPendienteNacexEnvios
+                  ? 'border-orange-400 bg-orange-50 text-orange-800 dark:border-orange-700 dark:bg-orange-950/70 dark:text-orange-200'
+                  : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700'
+              }`}
+            >
+              <Truck className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Pendientes de entregar a Nacex</span>
+            </button>
+
             {hayFiltrosActivos && (
               <button
                 type="button"
@@ -1378,6 +2011,9 @@ export const EnviosView: React.FC = () => {
                     </button>
                   </th>
                   <th scope="col" className="px-3 py-3">
+                    <span className="whitespace-nowrap">A Nacex</span>
+                  </th>
+                  <th scope="col" className="px-3 py-3">
                     <button
                       type="button"
                       onClick={() => toggleOrden('personaEnvio')}
@@ -1474,6 +2110,53 @@ export const EnviosView: React.FC = () => {
                         <td className="px-3 py-3 font-mono text-xs text-slate-600 tabular-nums whitespace-nowrap dark:text-slate-300">
                           {envio.fecha || '—'}
                         </td>
+                        <td className="px-3 py-3">
+                          {(() => {
+                            const resNacex = resumenEntregaANacexEnvio(
+                              envio.id,
+                              entregasNacex,
+                              envio.estado
+                            );
+                            if (resNacex.entregadoCompleto) {
+                              const unica =
+                                resNacex.entregas.length === 1 ? resNacex.entregas[0] : null;
+                              return (
+                                <span className="inline-flex items-center gap-1 rounded-md border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-700 dark:border-emerald-800/80 dark:bg-emerald-950/60 dark:text-emerald-300">
+                                  <CheckCircle2 className="h-3 w-3 shrink-0" aria-hidden="true" />
+                                  <span>
+                                    {unica
+                                      ? `Entregado a Nacex por ${unica.por}${
+                                          unica.fecha
+                                            ? ` el ${formatearFechaHoraHistorial(unica.fecha)}`
+                                            : ''
+                                        }`
+                                      : `Entregado a Nacex (${resNacex.entregados}/${resNacex.totalDocs})`}
+                                  </span>
+                                </span>
+                              );
+                            }
+                            if (resNacex.entregadoParcial) {
+                              return (
+                                <span className="inline-flex items-center rounded-md border border-orange-300 bg-orange-50 px-2 py-0.5 text-[11px] font-semibold text-orange-800 dark:border-orange-800/80 dark:bg-orange-950/60 dark:text-orange-300">
+                                  Entrega a Nacex parcial ({resNacex.entregados}/
+                                  {resNacex.totalDocs})
+                                </span>
+                              );
+                            }
+                            if (resNacex.pendiente) {
+                              return (
+                                <span className="inline-flex items-center rounded-md border border-orange-300 bg-orange-50 px-2 py-0.5 text-[11px] font-semibold text-orange-800 dark:border-orange-800/80 dark:bg-orange-950/60 dark:text-orange-300">
+                                  Pendiente de entregar a Nacex
+                                </span>
+                              );
+                            }
+                            return (
+                              <span className="text-[11px] text-slate-400 dark:text-slate-500">
+                                —
+                              </span>
+                            );
+                          })()}
+                        </td>
                         <td className="px-3 py-3 text-xs font-bold text-red-700 whitespace-nowrap dark:text-red-400">
                           {personasUnicasTexto}
                         </td>
@@ -1525,7 +2208,7 @@ export const EnviosView: React.FC = () => {
                       {/* Fila expandida: lista de bultos con pedido, persona e importe efectivos */}
                       {estaExpandido && (
                         <tr className="bg-slate-50/70 dark:bg-slate-800/30">
-                          <td colSpan={10} className="px-6 py-4">
+                          <td colSpan={11} className="px-6 py-4">
                             <p className="mb-2 text-xs font-semibold text-slate-500 dark:text-slate-400">
                               Bultos del envío #{envio.id} ({numBultos})
                             </p>
@@ -1566,9 +2249,63 @@ export const EnviosView: React.FC = () => {
                                         {b.entregado === true && (
                                           <span className="inline-flex items-center gap-1 rounded bg-emerald-50 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300">
                                             <CheckCircle2 className="h-3 w-3 shrink-0" aria-hidden="true" />
-                                            <span>Entregado</span>
+                                            <span>
+                                              Entregado
+                                              {b.entregadoEn
+                                                ? ` · ${formatearFechaHoraHistorial(b.entregadoEn)}`
+                                                : ''}
+                                            </span>
                                           </span>
                                         )}
+                                        {(() => {
+                                          const clavePersonaBulto = personaBulto
+                                            ? normalizarNombrePersona(personaBulto)
+                                            : '';
+                                          const docEntregaNacexBulto = clavePersonaBulto
+                                            ? mapaEntregasNacex.get(
+                                                `${envio.id}::${clavePersonaBulto}::${b.pedidoId}`
+                                              )
+                                            : undefined;
+                                          if (docEntregaNacexBulto?.estado === 'Entregado') {
+                                            return (
+                                              <span className="inline-flex items-center gap-1 rounded bg-emerald-50 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300">
+                                                <CheckCircle2
+                                                  className="h-3 w-3 shrink-0"
+                                                  aria-hidden="true"
+                                                />
+                                                <span>
+                                                  Entregado a Nacex por{' '}
+                                                  {docEntregaNacexBulto.entregadoANacexPor ||
+                                                    personaBulto ||
+                                                    'Persona'}
+                                                  {docEntregaNacexBulto.entregadoANacexEn
+                                                    ? ` · ${formatearFechaHoraHistorial(
+                                                        docEntregaNacexBulto.entregadoANacexEn
+                                                      )}`
+                                                    : ''}
+                                                </span>
+                                              </span>
+                                            );
+                                          }
+                                          if (
+                                            docEntregaNacexBulto?.estado === 'Pendiente' ||
+                                            (envio.estado === 'Enviado' && personaBulto)
+                                          ) {
+                                            return (
+                                              <>
+                                                <span className="inline-flex items-center rounded bg-orange-50 px-1.5 py-0.5 text-[10px] font-semibold text-orange-800 dark:bg-orange-950/60 dark:text-orange-300">
+                                                  Pendiente de entregar a Nacex
+                                                </span>
+                                                {docEntregaNacexBulto?.modificadoTrasEntrega && (
+                                                  <span className="inline-flex items-center rounded border border-amber-300 bg-amber-50 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800 dark:border-amber-800/80 dark:bg-amber-950/60 dark:text-amber-300">
+                                                    Actualizado
+                                                  </span>
+                                                )}
+                                              </>
+                                            );
+                                          }
+                                          return null;
+                                        })()}
                                         <span className="font-medium text-slate-800 dark:text-slate-200">
                                           {b.producto}
                                         </span>

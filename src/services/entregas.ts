@@ -7,11 +7,13 @@ import {
   query,
   runTransaction,
   serverTimestamp,
+  updateDoc,
   where,
 } from 'firebase/firestore';
 import { db } from '../firebase';
 import {
   BultoEnvio,
+  EntregaNacex,
   Envio,
   EstadoEnvio,
   HistorialEstado,
@@ -20,10 +22,14 @@ import {
   Pedido,
 } from '../types/pedido';
 import {
+  aplicarEscriturasEntregasNacexEnTransaccion,
+  buscarEntregasNacexPorEnvioIds,
   buscarEnvioIdsParaPedidos,
   calcularSumaBultosEnvio,
   construirResumenYEnriquecerEnvio,
+  planificarSincronizacionEntregasNacex,
   prepararActualizacionImputacionesPedido,
+  recopilarDocIdsEntregaNacex,
   redondearImporte,
   sanitizarBultoEnvio,
   sonBultosIguales,
@@ -58,6 +64,17 @@ export interface ResultadoEntregaEnvio {
 export interface ResultadoReversionEnvio {
   envioId: number;
   pedidosRevertidos: number[];
+}
+
+export interface OpcionesEntregaANacex {
+  uid: string;
+  esAdmin?: boolean;
+  personaEnvioVisible?: string;
+}
+
+export interface ResultadoEntregaANacex {
+  entregaId: string;
+  persona: string;
 }
 
 function sanitizarLineaPedido(
@@ -177,6 +194,11 @@ function aplicarActualizacionAEnvio(
       ? redondearImporte(actualizacion.importe)
       : redondearImporte(base.importe);
 
+  const personaFinal =
+    actualizacion?.personaEnvio !== undefined
+      ? String(actualizacion.personaEnvio).trim().slice(0, 120)
+      : base.personaEnvio;
+
   return {
     ...base,
     referencia:
@@ -188,10 +210,7 @@ function aplicarActualizacionAEnvio(
       actualizacion?.fecha !== undefined
         ? String(actualizacion.fecha).trim().slice(0, 20) || base.fecha
         : base.fecha,
-    personaEnvio:
-      actualizacion?.personaEnvio !== undefined
-        ? String(actualizacion.personaEnvio).trim().slice(0, 120)
-        : base.personaEnvio,
+    personaEnvio: personaFinal,
     importe: importeFinal,
     bultos: bultosLimpios,
     calcularImporteDesdeBultos: calcularDesdeBultos,
@@ -262,7 +281,7 @@ async function predescubrirEnviosRelacionados(
 
   try {
     if (esNacex) {
-      // Nacex solo puede listar envíos en estado == 'Enviado' según firestore.rules
+      // Nacex puede listar todos los envíos en estado == 'Enviado' según firestore.rules
       const snap = await getDocs(
         query(collection(db, 'envios'), where('estado', '==', 'Enviado'))
       );
@@ -332,6 +351,10 @@ export async function marcarPedidosEntregados(
     idsParaDescubrir,
     esNacex
   );
+
+  const preexistentesEntregasNacex = !esNacex
+    ? await buscarEntregasNacexPorEnvioIds([envioNumId, ...otrosEnvioIdsCandidatos])
+    : new Map<string, EntregaNacex>();
 
   return runTransaction(db, async (transaction) => {
     // 1. Leer envío actual y verificar estado "Enviado"
@@ -407,6 +430,25 @@ export async function marcarPedidosEntregados(
       for (let i = 0; i < extraPedidoIds.length; i++) {
         if (extraSnaps[i].exists()) {
           pedidosMap.set(extraPedidoIds[i], extraSnaps[i].data() as Pedido);
+        }
+      }
+    }
+
+    const entregasExistentesMap = new Map<string, EntregaNacex>();
+    if (!esNacex) {
+      const entregaDocIds = recopilarDocIdsEntregaNacex(
+        [envioEfectivo, ...otrosEnviosExistentes],
+        pedidosMap,
+        preexistentesEntregasNacex
+      );
+      if (entregaDocIds.length > 0) {
+        const entregaSnaps = await Promise.all(
+          entregaDocIds.map((eid) => transaction.get(doc(db, 'entregasNacex', eid)))
+        );
+        for (const s of entregaSnaps) {
+          if (s.exists()) {
+            entregasExistentesMap.set(s.id, { ...(s.data() as EntregaNacex), id: s.id });
+          }
         }
       }
     }
@@ -819,6 +861,19 @@ export async function marcarPedidosEntregados(
       transaction.update(actPed.ref, actPed.payload);
     }
 
+    if (!esNacex) {
+      const enviosSincronizables = [
+        envioActualizadoParaRecalculo,
+        ...actualizacionesOtrosEnvios.map((a) => a.envioActualizado),
+      ];
+      const escriturasEntregasNacex = planificarSincronizacionEntregasNacex({
+        envios: enviosSincronizables,
+        pedidosMap: pedidosMapFinal,
+        existentesPorDocId: entregasExistentesMap,
+      });
+      aplicarEscriturasEntregasNacexEnTransaccion(transaction, escriturasEntregasNacex);
+    }
+
     return {
       envioId: envioNumId,
       nuevoEstadoEnvio,
@@ -878,6 +933,9 @@ export async function revertirEntregaEnvio(
   } else {
     candidatosEnvioIds = await predescubrirEnviosRelacionados(envioNumId, [], false);
   }
+
+  const allEnvioIdsPre = Array.from(new Set([envioNumId, ...candidatosEnvioIds]));
+  const preexistentesEntregasNacex = await buscarEntregasNacexPorEnvioIds(allEnvioIdsPre);
 
   return runTransaction(db, async (transaction) => {
     const envioRef = doc(db, 'envios', envioDocId);
@@ -953,6 +1011,22 @@ export async function revertirEntregaEnvio(
         if (extraSnaps[i].exists()) {
           pedidosMapForResumen.set(extraPedidoIds[i], extraSnaps[i].data() as Pedido);
         }
+      }
+    }
+
+    // Leer entregasNacex antes de realizar ninguna escritura
+    const entregaDocIds = recopilarDocIdsEntregaNacex(
+      [envioEfectivo],
+      pedidosMapForResumen,
+      preexistentesEntregasNacex
+    );
+    const entregaSnaps = await Promise.all(
+      entregaDocIds.map((eid) => transaction.get(doc(db, 'entregasNacex', eid)))
+    );
+    const entregasExistentesMap = new Map<string, EntregaNacex>();
+    for (const s of entregaSnaps) {
+      if (s.exists()) {
+        entregasExistentesMap.set(s.id, { ...(s.data() as EntregaNacex), id: s.id });
       }
     }
 
@@ -1119,6 +1193,12 @@ export async function revertirEntregaEnvio(
       },
     ]);
 
+    const escriturasEntregasNacex = planificarSincronizacionEntregasNacex({
+      envios: [envioConResumenRev],
+      pedidosMap: pedidosMapFinal,
+      existentesPorDocId: entregasExistentesMap,
+    });
+
     if (actualizacionEnvio) {
       transaction.update(envioRef, {
         referencia: envioConResumenRev.referencia,
@@ -1160,9 +1240,64 @@ export async function revertirEntregaEnvio(
       transaction.update(act.ref, act.payload);
     }
 
+    aplicarEscriturasEntregasNacexEnTransaccion(transaction, escriturasEntregasNacex);
+
     return {
       envioId: envioNumId,
       pedidosRevertidos,
     };
   });
+}
+
+/**
+ * Confirma que una persona ha entregado a Nacex un documento de la colección `entregasNacex`
+ * (correspondiente a un único pedido y persona dentro de un envío en curso).
+ *
+ * - Solo actualiza ese documento en `entregasNacex`; no accede ni modifica `envios` ni `pedidos`.
+ */
+export async function confirmarEntregaNacexDoc(
+  entregaId: string,
+  usuarioActor: string,
+  opciones: OpcionesEntregaANacex
+): Promise<ResultadoEntregaANacex> {
+  const docIdLimpio = String(entregaId || '').trim();
+  const nombreActor = String(usuarioActor || '').trim().slice(0, 120);
+  const uidFinal = String(opciones.uid || '').trim().slice(0, 128);
+  const esAdmin = Boolean(opciones.esAdmin);
+
+  if (!docIdLimpio) {
+    throw new Error('Identificador de entrega a Nacex inválido.');
+  }
+  if (!uidFinal) {
+    throw new Error('Usuario no autenticado.');
+  }
+
+  const personaMostrar = esAdmin
+    ? String(opciones.personaEnvioVisible || nombreActor || 'Persona')
+        .trim()
+        .slice(0, 120)
+    : nombreActor ||
+      String(opciones.personaEnvioVisible || 'Persona')
+        .trim()
+        .slice(0, 120);
+
+  const payload: Record<string, unknown> = {
+    estado: 'Entregado',
+    entregadoANacexEn: serverTimestamp(),
+    entregadoANacexPor: personaMostrar,
+    entregadoANacexUid: uidFinal,
+    modificadoTrasEntrega: false,
+    actualizadoEn: serverTimestamp(),
+  };
+
+  if (esAdmin && nombreActor) {
+    payload.registradoPor = nombreActor;
+  }
+
+  await updateDoc(doc(db, 'entregasNacex', docIdLimpio), payload);
+
+  return {
+    entregaId: docIdLimpio,
+    persona: personaMostrar,
+  };
 }

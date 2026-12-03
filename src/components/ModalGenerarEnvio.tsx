@@ -3,14 +3,19 @@ import {
   AlertTriangle,
   ChevronDown,
   ChevronRight,
+  Eye,
   Loader2,
   Package,
+  Plus,
+  Receipt,
   SlidersHorizontal,
   Trash2,
   Truck,
   X,
 } from 'lucide-react';
 import { ModalConfirmacion } from './ModalConfirmacion';
+import { ModalTicketEnvio } from './ModalTicketEnvio';
+import { useAuth } from '../context/AuthContext';
 import {
   generarReferenciaEnvioAuto,
   obtenerFechaLocalHoy,
@@ -25,21 +30,56 @@ import {
   redondearImporte,
   tieneImportePropioBulto,
 } from '../services/sincronizacion';
-import { BultoEnvio, ESTADOS_ENVIO, EstadoEnvio, SeleccionBultoItem } from '../types/pedido';
+import {
+  MAX_LINEAS_TICKET,
+  calcularDesgloseYTotalTicket,
+  centimosAEuros,
+  crearLineaTicketDesdeEntrada,
+  formatearImporteTicket,
+} from '../services/tickets';
+import {
+  AnchoPapelTicket,
+  BultoEnvio,
+  ESTADOS_ENVIO,
+  EstadoEnvio,
+  FORMAS_PAGO_TICKET,
+  LineaTicketEnvio,
+  SeleccionBultoItem,
+} from '../types/pedido';
+import { DatosVistaTicket } from '../utils/ticketImpresion';
 
 interface ModalGenerarEnvioProps {
   abierto: boolean;
   onCerrar: () => void;
 }
 
+interface FilaTicketEditable {
+  key: string;
+  manual: boolean;
+  pedidoId?: number;
+  numeroBultoPedido?: number;
+  totalBultosPedido?: number;
+  descripcion: string;
+  unidades: string;
+  precio: string;
+  descuento: string;
+  tipoIgi: number;
+}
+
 export const ModalGenerarEnvio: React.FC<ModalGenerarEnvioProps> = ({ abierto, onCerrar }) => {
+  const { userProfile } = useAuth();
   const {
     pedidos,
     envios,
+    configTicket,
     seleccionBultos,
     quitarDeSeleccionEnvio,
     crearEnvioDesdeSeleccion,
   } = usePedidos();
+
+  const uidKey = userProfile?.uid || 'anon';
+  const storageActivoKey = `fotocine_ticket_activo_${uidKey}`;
+  const storagePapelKey = `fotocine_ticket_papel_${uidKey}`;
 
   const [bultosLocales, setBultosLocales] = useState<SeleccionBultoItem[]>([]);
   const [bultosExpandidos, setBultosExpandidos] = useState<Set<string>>(new Set());
@@ -54,9 +94,26 @@ export const ModalGenerarEnvio: React.FC<ModalGenerarEnvioProps> = ({ abierto, o
   const [guardando, setGuardando] = useState(false);
   const [errorModal, setErrorModal] = useState('');
 
+  // Estado del Ticket de envío opcional
+  const [ticketSeccionAbierta, setTicketSeccionAbierta] = useState(false);
+  const [imprimirTicket, setImprimirTicket] = useState(false);
+  const [filasTicket, setFilasTicket] = useState<FilaTicketEditable[]>([]);
+  const [bultosOmitidosTicket, setBultosOmitidosTicket] = useState<Set<string>>(new Set());
+  const [formaPagoTicket, setFormaPagoTicket] = useState<string>('');
+  const [anchoPapelTicket, setAnchoPapelTicket] = useState<AnchoPapelTicket>(
+    configTicket.anchoPapelDefecto
+  );
+  const [usarTotalTicketEnEnvio, setUsarTotalTicketEnEnvio] = useState(false);
+  const [previewProvisional, setPreviewProvisional] = useState<DatosVistaTicket | null>(null);
+
+  const igiPorDefecto = configTicket.tiposIgi.includes(4.5)
+    ? 4.5
+    : configTicket.tiposIgi[0] ?? 4.5;
+
   useEffect(() => {
     if (!abierto) return;
-    setBultosLocales(seleccionBultos.map((b) => ({ ...b })));
+    const iniciales = seleccionBultos.map((b) => ({ ...b }));
+    setBultosLocales(iniciales);
     setBultosExpandidos(new Set());
     setReferencia('');
     setPersonaEnvio('');
@@ -68,7 +125,46 @@ export const ModalGenerarEnvio: React.FC<ModalGenerarEnvioProps> = ({ abierto, o
     setConfirmandoEntregaDirecta(false);
     setGuardando(false);
     setErrorModal('');
-  }, [abierto, seleccionBultos]);
+    setUsarTotalTicketEnEnvio(false);
+    setFormaPagoTicket('');
+    setBultosOmitidosTicket(new Set());
+    setPreviewProvisional(null);
+
+    let activoGuardado = false;
+    let papelGuardado: AnchoPapelTicket = configTicket.anchoPapelDefecto;
+    try {
+      activoGuardado = localStorage.getItem(storageActivoKey) === '1';
+      const pRaw = localStorage.getItem(storagePapelKey);
+      if (pRaw === '58' || pRaw === '80') {
+        papelGuardado = Number(pRaw) as AnchoPapelTicket;
+      }
+    } catch {
+      // Ignorar errores de localStorage
+    }
+    setImprimirTicket(activoGuardado);
+    setTicketSeccionAbierta(activoGuardado);
+    setAnchoPapelTicket(papelGuardado);
+
+    const pedidosLookup = new Map(pedidos.map((p) => [p.id, p]));
+    setFilasTicket(
+      iniciales.slice(0, MAX_LINEAS_TICKET).map((item) => {
+        const ped = pedidosLookup.get(item.pedidoId);
+        const pos = ped ? obtenerPosicionBultoEnPedido(ped, item.lineaId, item.producto) : null;
+        return {
+          key: `bulto::${item.pedidoId}::${item.lineaId}`,
+          manual: false,
+          pedidoId: item.pedidoId,
+          numeroBultoPedido: pos?.numero ?? item.numeroBultoPedido,
+          totalBultosPedido: pos?.total ?? item.totalBultosPedido ?? ped?.lineas.length,
+          descripcion: item.producto,
+          unidades: String(item.cantidad),
+          precio: tieneImportePropioBulto(item) ? String(item.importe) : '',
+          descuento: '',
+          tipoIgi: igiPorDefecto,
+        };
+      })
+    );
+  }, [abierto, seleccionBultos, configTicket.anchoPapelDefecto, igiPorDefecto, storageActivoKey, storagePapelKey]);
 
   const sumaBultosCalculada = useMemo(
     () => calcularSumaBultosEnvio(bultosLocales),
@@ -182,11 +278,63 @@ export const ModalGenerarEnvio: React.FC<ModalGenerarEnvioProps> = ({ abierto, o
     return { gruposPorPedido: grupos, resumenIncompletosModal: incompletos };
   }, [bultosLocales, pedidosMap]);
 
+  // Cálculos en vivo del ticket (en céntimos enteros)
+  const { lineasTicketCalculadas, calculoTicket, erroresFilasTicket } = useMemo(() => {
+    const errores = new Map<string, string>();
+    const lineas: LineaTicketEnvio[] = [];
+
+    for (const fila of filasTicket) {
+      const udsNum = Number(fila.unidades.replace(',', '.'));
+      const precioTxt = fila.precio.trim().replace(',', '.');
+      const precioNum = precioTxt === '' ? Number.NaN : Number(precioTxt);
+      const dtoTxt = fila.descuento.trim().replace(',', '.');
+      const dtoNum = dtoTxt === '' ? 0 : Number(dtoTxt);
+
+      if (!fila.descripcion.trim()) {
+        errores.set(fila.key, 'Falta la descripción');
+      } else if (!Number.isFinite(udsNum) || udsNum <= 0) {
+        errores.set(fila.key, 'Unidades > 0');
+      } else if (precioTxt === '' || !Number.isFinite(precioNum) || precioNum < 0) {
+        errores.set(fila.key, 'Precio obligatorio (>= 0)');
+      } else if (!Number.isFinite(dtoNum) || dtoNum < 0 || dtoNum > 100) {
+        errores.set(fila.key, '%D entre 0 y 100');
+      }
+
+      lineas.push(
+        crearLineaTicketDesdeEntrada({
+          descripcion: fila.descripcion,
+          pedidoId: fila.pedidoId,
+          numeroBultoPedido: fila.numeroBultoPedido,
+          totalBultosPedido: fila.totalBultosPedido,
+          unidades: Number.isFinite(udsNum) && udsNum > 0 ? udsNum : 1,
+          precioUnitarioEuros: Number.isFinite(precioNum) && precioNum >= 0 ? precioNum : 0,
+          descuento: Number.isFinite(dtoNum) ? dtoNum : 0,
+          tipoIgi: fila.tipoIgi,
+          manual: fila.manual,
+        })
+      );
+    }
+
+    const calc = calcularDesgloseYTotalTicket(lineas, configTicket.preciosConIgi);
+    return {
+      lineasTicketCalculadas: calc.lineas,
+      calculoTicket: calc,
+      erroresFilasTicket: errores,
+    };
+  }, [filasTicket, configTicket.preciosConIgi]);
+
+  const totalTicketEuros = centimosAEuros(calculoTicket.totalCent);
+
   if (!abierto) return null;
 
   const siguienteIdEstimado = envios.reduce((max, e) => Math.max(max, e.id), 0) + 1;
   const refPreviewAuto = generarReferenciaEnvioAuto(fecha, siguienteIdEstimado);
   const referenciaFinalMostrar = referencia.trim() || refPreviewAuto;
+  const sinPersonaAsignada =
+    bultosLocales.length > 0 &&
+    bultosLocales.some(
+      (b) => !obtenerPersonaEfectivaBulto({ personaEnvio: b.personaEnvio }, { personaEnvio })
+    );
 
   const claveItem = (item: SeleccionBultoItem) => `${item.pedidoId}::${item.lineaId}`;
 
@@ -233,7 +381,125 @@ export const ModalGenerarEnvio: React.FC<ModalGenerarEnvioProps> = ({ abierto, o
     setBultosLocales((prev) =>
       prev.filter((b) => !(b.pedidoId === item.pedidoId && b.lineaId === item.lineaId))
     );
+    setFilasTicket((prev) =>
+      prev.filter((f) => f.key !== `bulto::${item.pedidoId}::${item.lineaId}`)
+    );
     quitarDeSeleccionEnvio(item.pedidoId, item.lineaId);
+  };
+
+  const toggleImprimirTicket = (activo: boolean) => {
+    setImprimirTicket(activo);
+    if (activo) setTicketSeccionAbierta(true);
+    else setUsarTotalTicketEnEnvio(false);
+    try {
+      localStorage.setItem(storageActivoKey, activo ? '1' : '0');
+    } catch {
+      // Ignorar
+    }
+  };
+
+  const cambiarAnchoPapelTicket = (ancho: AnchoPapelTicket) => {
+    setAnchoPapelTicket(ancho);
+    try {
+      localStorage.setItem(storagePapelKey, String(ancho));
+    } catch {
+      // Ignorar
+    }
+  };
+
+  const actualizarFilaTicket = (
+    key: string,
+    patch: Partial<FilaTicketEditable>
+  ) => {
+    setFilasTicket((prev) => prev.map((f) => (f.key === key ? { ...f, ...patch } : f)));
+  };
+
+  const agregarLineaManualTicket = () => {
+    if (filasTicket.length >= MAX_LINEAS_TICKET) return;
+    setFilasTicket((prev) => [
+      ...prev,
+      {
+        key: `manual::${Date.now()}::${Math.random().toString(36).slice(2, 6)}`,
+        manual: true,
+        descripcion: '',
+        unidades: '1',
+        precio: '',
+        descuento: '',
+        tipoIgi: igiPorDefecto,
+      },
+    ]);
+  };
+
+  const quitarFilaTicket = (fila: FilaTicketEditable) => {
+    setFilasTicket((prev) => prev.filter((f) => f.key !== fila.key));
+    if (!fila.manual && fila.pedidoId) {
+      setBultosOmitidosTicket((prev) => new Set(prev).add(fila.key));
+    }
+  };
+
+  const restaurarBultosOmitidosTicket = () => {
+    const existentes = new Set(filasTicket.map((f) => f.key));
+    const recuperados: FilaTicketEditable[] = [];
+    for (const item of bultosLocales) {
+      const k = `bulto::${item.pedidoId}::${item.lineaId}`;
+      if (!existentes.has(k) && filasTicket.length + recuperados.length < MAX_LINEAS_TICKET) {
+        const ped = pedidosMap.get(item.pedidoId);
+        const pos = ped ? obtenerPosicionBultoEnPedido(ped, item.lineaId, item.producto) : null;
+        recuperados.push({
+          key: k,
+          manual: false,
+          pedidoId: item.pedidoId,
+          numeroBultoPedido: pos?.numero ?? item.numeroBultoPedido,
+          totalBultosPedido: pos?.total ?? item.totalBultosPedido ?? ped?.lineas.length,
+          descripcion: item.producto,
+          unidades: String(item.cantidad),
+          precio: tieneImportePropioBulto(item) ? String(item.importe) : '',
+          descuento: '',
+          tipoIgi: igiPorDefecto,
+        });
+      }
+    }
+    setFilasTicket((prev) => [...recuperados, ...prev].slice(0, MAX_LINEAS_TICKET));
+    setBultosOmitidosTicket(new Set());
+  };
+
+  const validarTicketParaEnvio = (): boolean => {
+    if (!imprimirTicket) return true;
+    if (filasTicket.length === 0) {
+      setTicketSeccionAbierta(true);
+      setErrorModal(
+        'Has activado imprimir ticket, pero no queda ninguna línea en el ticket. Añade una línea o desactiva el ticket.'
+      );
+      return false;
+    }
+    if (erroresFilasTicket.size > 0) {
+      setTicketSeccionAbierta(true);
+      setErrorModal(
+        'Revisa las líneas del ticket: todos los artículos deben tener descripción, unidades > 0 y un precio unitario obligatorio (>= 0).'
+      );
+      return false;
+    }
+    return true;
+  };
+
+  const handleAbrirVistaPreviaProvisional = () => {
+    if (!validarTicketParaEnvio()) return;
+    setErrorModal('');
+    const nombreUsuario = (userProfile?.nombre || userProfile?.usuario || 'Usuario')
+      .trim()
+      .slice(0, 120);
+    setPreviewProvisional({
+      numero: '(provisional)',
+      esProvisional: true,
+      fecha: new Date(),
+      lineas: lineasTicketCalculadas,
+      formaPago: formaPagoTicket,
+      anchoPapel: anchoPapelTicket,
+      totalCent: calculoTicket.totalCent,
+      desgloseIgi: calculoTicket.desgloseIgi,
+      atendidoPor: nombreUsuario,
+      esCopia: false,
+    });
   };
 
   const handleIntentarGenerar = (e: React.FormEvent) => {
@@ -246,7 +512,9 @@ export const ModalGenerarEnvio: React.FC<ModalGenerarEnvioProps> = ({ abierto, o
       setErrorModal('Un envío admite un máximo de 100 bultos.');
       return;
     }
-    if (!calcularDesdeBultos) {
+    if (!validarTicketParaEnvio()) return;
+
+    if (!usarTotalTicketEnEnvio && !calcularDesdeBultos) {
       const impNum = importe.trim() === '' ? 0 : Number(importe);
       if (Number.isNaN(impNum) || impNum < 0) {
         setErrorModal('El importe debe ser un número mayor o igual que 0.');
@@ -266,11 +534,15 @@ export const ModalGenerarEnvio: React.FC<ModalGenerarEnvioProps> = ({ abierto, o
     setGuardando(true);
     setErrorModal('');
     try {
-      const impNum = calcularDesdeBultos
-        ? sumaBultosCalculada
-        : importe.trim() === ''
-          ? 0
-          : redondearImporte(Number(importe));
+      const usarTicket = imprimirTicket && lineasTicketCalculadas.length > 0;
+      const sincronizarImporte = usarTicket && usarTotalTicketEnEnvio;
+      const impNum = sincronizarImporte
+        ? totalTicketEuros
+        : calcularDesdeBultos
+          ? sumaBultosCalculada
+          : importe.trim() === ''
+            ? 0
+            : redondearImporte(Number(importe));
       await crearEnvioDesdeSeleccion({
         items: bultosLocales.map((b) => ({
           ...b,
@@ -279,9 +551,18 @@ export const ModalGenerarEnvio: React.FC<ModalGenerarEnvioProps> = ({ abierto, o
         referencia: referencia.trim(),
         personaEnvio: personaEnvio.trim(),
         importe: Math.max(0, impNum),
-        calcularImporteDesdeBultos: calcularDesdeBultos,
+        calcularImporteDesdeBultos: sincronizarImporte ? false : calcularDesdeBultos,
         fecha: fecha.trim(),
         estado,
+        ...(usarTicket
+          ? {
+              ticket: {
+                lineas: lineasTicketCalculadas,
+                formaPago: formaPagoTicket,
+                anchoPapel: anchoPapelTicket,
+              },
+            }
+          : {}),
       });
       setConfirmando(false);
       setConfirmandoEntregaDirecta(false);
@@ -560,9 +841,10 @@ export const ModalGenerarEnvio: React.FC<ModalGenerarEnvioProps> = ({ abierto, o
                 <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-medium text-slate-700 dark:text-slate-300">
                   <input
                     type="checkbox"
-                    checked={calcularDesdeBultos}
+                    disabled={imprimirTicket && usarTotalTicketEnEnvio}
+                    checked={!(imprimirTicket && usarTotalTicketEnEnvio) && calcularDesdeBultos}
                     onChange={(e) => setCalcularDesdeBultos(e.target.checked)}
-                    className="h-4 w-4 rounded border-slate-300 text-red-600 focus:ring-red-500"
+                    className="h-4 w-4 rounded border-slate-300 text-red-600 focus:ring-red-500 disabled:opacity-50"
                   />
                   <span>Calcular como suma de bultos</span>
                 </label>
@@ -606,11 +888,24 @@ export const ModalGenerarEnvio: React.FC<ModalGenerarEnvioProps> = ({ abierto, o
                     maxLength={120}
                     value={personaEnvio}
                     onChange={(e) => setPersonaEnvio(e.target.value)}
-                    placeholder="Nombre del remitente o responsable..."
+                    placeholder="Nombre quien lleva el paquete a Nacex (ej. Ana)..."
                     className="mt-1 w-full rounded-lg border border-red-300 bg-white px-3 py-2 text-sm font-bold text-red-700 placeholder:font-normal placeholder:text-slate-400 focus:border-red-500 focus:outline-none dark:border-red-800/80 dark:bg-slate-800 dark:text-red-400 dark:placeholder:text-slate-500"
                   />
                 </div>
               </div>
+
+              {sinPersonaAsignada && (
+                <div
+                  role="status"
+                  className="flex items-start gap-2 rounded-xl border border-amber-300 bg-amber-50 p-3 text-xs font-medium text-amber-900 dark:border-amber-800 dark:bg-amber-950/60 dark:text-amber-200"
+                >
+                  <AlertTriangle
+                    className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400"
+                    aria-hidden="true"
+                  />
+                  <span>Sin Persona de envío, nadie podrá confirmar la entrega a Nacex.</span>
+                </div>
+              )}
 
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                 <div>
@@ -625,16 +920,28 @@ export const ModalGenerarEnvio: React.FC<ModalGenerarEnvioProps> = ({ abierto, o
                     type="number"
                     step="0.01"
                     min="0"
-                    disabled={calcularDesdeBultos}
-                    value={calcularDesdeBultos ? sumaBultosCalculada.toFixed(2) : importe}
+                    disabled={calcularDesdeBultos || (imprimirTicket && usarTotalTicketEnEnvio)}
+                    value={
+                      imprimirTicket && usarTotalTicketEnEnvio
+                        ? totalTicketEuros.toFixed(2)
+                        : calcularDesdeBultos
+                          ? sumaBultosCalculada.toFixed(2)
+                          : importe
+                    }
                     onChange={(e) => setImporte(e.target.value)}
                     placeholder="0.00"
                     className="mt-1 w-full rounded-lg border border-red-300 bg-white px-3 py-2 font-mono text-sm font-bold text-red-700 tabular-nums placeholder:font-normal placeholder:text-slate-400 focus:border-red-500 focus:outline-none disabled:bg-slate-100 disabled:opacity-80 dark:border-red-800/80 dark:bg-slate-800 dark:text-red-400 dark:placeholder:text-slate-500 dark:disabled:bg-slate-800/60"
                   />
-                  {calcularDesdeBultos && (
-                    <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
-                      Suma automática de los bultos.
+                  {imprimirTicket && usarTotalTicketEnEnvio ? (
+                    <p className="mt-1 text-[11px] font-medium text-amber-700 dark:text-amber-300">
+                      Sincronizado con el total del ticket.
                     </p>
+                  ) : (
+                    calcularDesdeBultos && (
+                      <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                        Suma automática de los bultos.
+                      </p>
+                    )
                   )}
                 </div>
 
@@ -687,6 +994,317 @@ export const ModalGenerarEnvio: React.FC<ModalGenerarEnvioProps> = ({ abierto, o
                   </p>
                 </div>
               </div>
+            </section>
+
+            {/* 3. Ticket de envío (opcional) */}
+            <section className="overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900/60">
+              <div className="flex flex-wrap items-center justify-between gap-2 bg-slate-50 px-4 py-3 dark:bg-slate-800/60">
+                <button
+                  type="button"
+                  onClick={() => setTicketSeccionAbierta((v) => !v)}
+                  aria-expanded={ticketSeccionAbierta}
+                  className="flex items-center gap-2 text-left text-xs font-bold tracking-wide text-slate-700 uppercase dark:text-slate-200"
+                >
+                  {ticketSeccionAbierta ? (
+                    <ChevronDown className="h-4 w-4 text-slate-500" aria-hidden="true" />
+                  ) : (
+                    <ChevronRight className="h-4 w-4 text-slate-500" aria-hidden="true" />
+                  )}
+                  <Receipt className="h-3.5 w-3.5 text-slate-500" aria-hidden="true" />
+                  <span>3. Ticket de envío (opcional)</span>
+                </button>
+
+                <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-semibold text-slate-800 dark:text-slate-200">
+                  <input
+                    type="checkbox"
+                    checked={imprimirTicket}
+                    onChange={(e) => toggleImprimirTicket(e.target.checked)}
+                    className="h-4 w-4 rounded border-slate-300 text-red-600 focus:ring-red-500"
+                  />
+                  <span>Imprimir ticket de los artículos del envío</span>
+                </label>
+              </div>
+
+              {ticketSeccionAbierta && (
+                <div className="space-y-4 border-t border-slate-200 p-4 dark:border-slate-800">
+                  {!imprimirTicket ? (
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      Activa la casilla &quot;Imprimir ticket de los artículos del envío&quot; para
+                      editar los precios unitarios, el IGI y generar el ticket térmico al crear el
+                      envío.
+                    </p>
+                  ) : (
+                    <>
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <p className="text-xs text-slate-600 dark:text-slate-400">
+                          {configTicket.preciosConIgi
+                            ? 'Precios unitarios con IGI incluido.'
+                            : 'Precios unitarios sin IGI (se sumará la cuota al total).'}{' '}
+                          El precio unitario es obligatorio en cada fila.
+                        </p>
+                        <div className="flex items-center gap-2">
+                          {bultosOmitidosTicket.size > 0 && (
+                            <button
+                              type="button"
+                              onClick={restaurarBultosOmitidosTicket}
+                              className="text-xs font-medium text-blue-600 hover:underline dark:text-blue-400"
+                            >
+                              Restaurar bultos omitidos
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            disabled={filasTicket.length >= MAX_LINEAS_TICKET}
+                            onClick={agregarLineaManualTicket}
+                            className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                          >
+                            <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>Añadir línea manual</span>
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="space-y-2.5">
+                        {filasTicket.map((fila, idx) => {
+                          const lineaCalc = lineasTicketCalculadas[idx];
+                          const errFila = erroresFilasTicket.get(fila.key);
+                          return (
+                            <div
+                              key={fila.key}
+                              className={`rounded-lg border p-3 text-xs ${
+                                errFila
+                                  ? 'border-red-300 bg-red-50/40 dark:border-red-900 dark:bg-red-950/20'
+                                  : 'border-slate-200 bg-slate-50/60 dark:border-slate-700 dark:bg-slate-800/40'
+                              }`}
+                            >
+                              <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  {fila.manual ? (
+                                    <span className="rounded bg-blue-100 px-1.5 py-0.5 text-[10px] font-semibold text-blue-800 dark:bg-blue-950 dark:text-blue-300">
+                                      Línea manual
+                                    </span>
+                                  ) : (
+                                    <span className="rounded bg-slate-200 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-slate-700 dark:bg-slate-700 dark:text-slate-200">
+                                      Ped. #{fila.pedidoId}
+                                      {fila.numeroBultoPedido && fila.totalBultosPedido
+                                        ? ` · Bulto ${fila.numeroBultoPedido}/${fila.totalBultosPedido}`
+                                        : ''}
+                                    </span>
+                                  )}
+                                  {errFila && (
+                                    <span className="text-[11px] font-semibold text-red-600 dark:text-red-400">
+                                      {errFila}
+                                    </span>
+                                  )}
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={() => quitarFilaTicket(fila)}
+                                  title="Quitar fila solo del ticket (no quita el bulto del envío)"
+                                  className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-500 hover:text-red-600 dark:text-slate-400 dark:hover:text-red-400"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                                  <span>Quitar del ticket</span>
+                                </button>
+                              </div>
+
+                              <div className="grid grid-cols-1 gap-2 sm:grid-cols-12">
+                                <div className="sm:col-span-5">
+                                  <label className="block text-[10px] font-medium text-slate-500 dark:text-slate-400">
+                                    Descripción
+                                  </label>
+                                  <input
+                                    type="text"
+                                    maxLength={200}
+                                    value={fila.descripcion}
+                                    onChange={(e) =>
+                                      actualizarFilaTicket(fila.key, {
+                                        descripcion: e.target.value,
+                                      })
+                                    }
+                                    placeholder={
+                                      fila.manual
+                                        ? 'Ej. Gastos de envío...'
+                                        : 'Descripción para el ticket'
+                                    }
+                                    className="mt-0.5 w-full rounded border border-slate-200 bg-white px-2 py-1.5 text-xs text-slate-900 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                                  />
+                                </div>
+
+                                <div className="grid grid-cols-4 gap-2 sm:col-span-7 sm:grid-cols-7">
+                                  <div className="sm:col-span-1">
+                                    <label className="block text-[10px] font-medium text-slate-500 dark:text-slate-400">
+                                      Ud.
+                                    </label>
+                                    <input
+                                      type="number"
+                                      step="0.01"
+                                      min="0.01"
+                                      value={fila.unidades}
+                                      onChange={(e) =>
+                                        actualizarFilaTicket(fila.key, {
+                                          unidades: e.target.value,
+                                        })
+                                      }
+                                      className="mt-0.5 w-full rounded border border-slate-200 bg-white px-1.5 py-1.5 font-mono text-xs text-slate-900 tabular-nums focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                                    />
+                                  </div>
+
+                                  <div className="sm:col-span-2">
+                                    <label className="block text-[10px] font-medium text-slate-500 dark:text-slate-400">
+                                      Precio (€) *
+                                    </label>
+                                    <input
+                                      type="number"
+                                      step="0.01"
+                                      min="0"
+                                      value={fila.precio}
+                                      onChange={(e) =>
+                                        actualizarFilaTicket(fila.key, {
+                                          precio: e.target.value,
+                                        })
+                                      }
+                                      placeholder="0.00"
+                                      className="mt-0.5 w-full rounded border border-slate-200 bg-white px-2 py-1.5 font-mono text-xs font-semibold text-slate-900 tabular-nums focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                                    />
+                                  </div>
+
+                                  <div className="sm:col-span-1">
+                                    <label className="block text-[10px] font-medium text-slate-500 dark:text-slate-400">
+                                      %D
+                                    </label>
+                                    <input
+                                      type="number"
+                                      step="0.1"
+                                      min="0"
+                                      max="100"
+                                      value={fila.descuento}
+                                      onChange={(e) =>
+                                        actualizarFilaTicket(fila.key, {
+                                          descuento: e.target.value,
+                                        })
+                                      }
+                                      placeholder="0"
+                                      className="mt-0.5 w-full rounded border border-slate-200 bg-white px-1.5 py-1.5 font-mono text-xs text-slate-900 tabular-nums focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                                    />
+                                  </div>
+
+                                  <div className="sm:col-span-2">
+                                    <label className="block text-[10px] font-medium text-slate-500 dark:text-slate-400">
+                                      IGI
+                                    </label>
+                                    <select
+                                      value={fila.tipoIgi}
+                                      onChange={(e) =>
+                                        actualizarFilaTicket(fila.key, {
+                                          tipoIgi: Number(e.target.value),
+                                        })
+                                      }
+                                      className="mt-0.5 w-full rounded border border-slate-200 bg-white px-1.5 py-1.5 font-mono text-xs text-slate-900 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                                    >
+                                      {configTicket.tiposIgi.map((t) => (
+                                        <option key={t} value={t}>
+                                          {String(t).replace('.', ',')} %
+                                        </option>
+                                      ))}
+                                    </select>
+                                  </div>
+
+                                  <div className="col-span-4 flex items-end justify-between sm:col-span-1 sm:flex-col sm:items-end">
+                                    <span className="text-[10px] font-medium text-slate-500 dark:text-slate-400">
+                                      Importe
+                                    </span>
+                                    <span className="py-1.5 font-mono text-xs font-bold text-slate-900 tabular-nums dark:text-slate-100">
+                                      {formatearImporteTicket(lineaCalc?.importeCent || 0)} €
+                                    </span>
+                                  </div>
+                                </div>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+
+                      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                        <div>
+                          <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                            Forma de pago
+                          </label>
+                          <select
+                            value={formaPagoTicket}
+                            onChange={(e) => setFormaPagoTicket(e.target.value)}
+                            className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+                          >
+                            {FORMAS_PAGO_TICKET.map((fp) => (
+                              <option key={fp.valor} value={fp.valor}>
+                                {fp.etiqueta}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+
+                        <div>
+                          <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                            Ancho del papel
+                          </label>
+                          <select
+                            value={anchoPapelTicket}
+                            onChange={(e) =>
+                              cambiarAnchoPapelTicket(Number(e.target.value) === 58 ? 58 : 80)
+                            }
+                            className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+                          >
+                            <option value={80}>80 mm (térmico estándar)</option>
+                            <option value={58}>58 mm (térmico estrecho)</option>
+                          </select>
+                        </div>
+                      </div>
+
+                      <div className="space-y-2 rounded-lg border border-slate-200 bg-slate-50 p-3 dark:border-slate-700 dark:bg-slate-800/50">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div>
+                            <span className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+                              Total del ticket:
+                            </span>{' '}
+                            <span className="font-mono text-base font-bold text-slate-900 tabular-nums dark:text-slate-100">
+                              {formatearImporteTicket(calculoTicket.totalCent)} €
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={handleAbrirVistaPreviaProvisional}
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-600 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                          >
+                            <Eye className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>Vista previa</span>
+                          </button>
+                        </div>
+
+                        <label className="flex cursor-pointer items-center gap-2 text-xs font-medium text-slate-700 dark:text-slate-300">
+                          <input
+                            type="checkbox"
+                            checked={usarTotalTicketEnEnvio}
+                            onChange={(e) => setUsarTotalTicketEnEnvio(e.target.checked)}
+                            className="h-4 w-4 rounded border-slate-300 text-red-600 focus:ring-red-500"
+                          />
+                          <span>Usar el total del ticket como Importe (€) del envío</span>
+                        </label>
+
+                        {usarTotalTicketEnEnvio && (
+                          <p className="flex items-start gap-1.5 text-[11px] font-medium text-amber-800 dark:text-amber-300">
+                            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                            <span>
+                              Al generar el envío, se sobrescribirá el campo &quot;Importe (€)&quot;
+                              del envío con {formatearImporteTicket(calculoTicket.totalCent)} € y se
+                              recalculará en los pedidos incluidos.
+                            </span>
+                          </p>
+                        )}
+                      </div>
+                    </>
+                  )}
+                </div>
+              )}
             </section>
 
             {errorModal && (
@@ -821,6 +1439,13 @@ export const ModalGenerarEnvio: React.FC<ModalGenerarEnvioProps> = ({ abierto, o
         onCancelar={() => {
           if (!guardando) setConfirmandoEntregaDirecta(false);
         }}
+      />
+
+      <ModalTicketEnvio
+        abierto={previewProvisional !== null}
+        datos={previewProvisional}
+        configTicket={configTicket}
+        onCerrar={() => setPreviewProvisional(null)}
       />
     </>
   );

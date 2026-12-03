@@ -27,11 +27,13 @@ import { obtenerNombrePais, obtenerProvinciaDesdeCP } from '../utils/provincias'
 export const DashboardView: React.FC = () => {
   const {
     pedidos,
+    entregasNacex,
     cargandoPedidos,
     avisos,
     clientesPorEmail,
     abrirDetallePedido,
     abrirNuevoPedido,
+    abrirEnviosPendientesNacex,
     abrirHistorialCliente,
     setFiltros,
     setVista,
@@ -64,6 +66,16 @@ export const DashboardView: React.FC = () => {
       facturacionTotal,
     };
   }, [pedidos]);
+
+  const pendientesEntregaANacex = useMemo(
+    () =>
+      new Set(
+        entregasNacex
+          .filter((d) => d.estado === 'Pendiente')
+          .map((d) => d.pedidoId)
+      ).size,
+    [entregasNacex]
+  );
 
   const datosPorEstado = useMemo(() => {
     return ESTADOS_PEDIDO.map((estado: EstadoPedido) => ({
@@ -160,7 +172,7 @@ export const DashboardView: React.FC = () => {
   return (
     <div className="space-y-6">
       {/* Tarjetas KPI */}
-      <section aria-label="Indicadores principales" className="grid grid-cols-2 gap-4 lg:grid-cols-5">
+      <section aria-label="Indicadores principales" className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-6">
         <div className="rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
           <p className="text-xs font-medium text-slate-500 dark:text-slate-400">Pedidos totales</p>
           <p className="mt-2 text-2xl font-bold tracking-tight text-slate-900 tabular-nums dark:text-slate-100">
@@ -212,7 +224,7 @@ export const DashboardView: React.FC = () => {
           </p>
         </div>
 
-        <div className="col-span-2 rounded-xl border border-slate-200 bg-white p-4 lg:col-span-1 dark:border-slate-800 dark:bg-slate-900">
+        <div className="rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
           <p className="text-xs font-medium text-slate-500 dark:text-slate-400">Unidades totales</p>
           <p className="mt-2 text-2xl font-bold tracking-tight text-slate-900 tabular-nums dark:text-slate-100">
             {kpis.unidadesTotales}
@@ -221,6 +233,29 @@ export const DashboardView: React.FC = () => {
             Media {(kpis.unidadesTotales / Math.max(1, kpis.total)).toFixed(1)} uds./pedido
           </p>
         </div>
+
+        <button
+          type="button"
+          onClick={abrirEnviosPendientesNacex}
+          className="rounded-xl border border-slate-200 bg-white p-4 text-left transition-colors hover:border-orange-300 hover:bg-orange-50/40 focus-visible:outline-2 focus-visible:outline-orange-600 dark:border-slate-800 dark:bg-slate-900 dark:hover:border-orange-800 dark:hover:bg-orange-950/20"
+        >
+          <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
+            Pendientes de entregar a Nacex
+          </p>
+          <p
+            className={`mt-2 text-2xl font-bold tracking-tight tabular-nums ${
+              pendientesEntregaANacex > 0
+                ? 'text-orange-600 dark:text-orange-400'
+                : 'text-slate-900 dark:text-slate-100'
+            }`}
+          >
+            {pendientesEntregaANacex}
+          </p>
+          <p className="mt-1 inline-flex items-center gap-1 text-xs font-medium text-orange-700 dark:text-orange-400">
+            <span>Ver en Envíos</span>
+            <ArrowRight className="h-3 w-3" aria-hidden="true" />
+          </p>
+        </button>
       </section>
 
       {/* Panel de Calidad de Datos */}
