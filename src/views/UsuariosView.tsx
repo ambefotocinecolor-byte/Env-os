@@ -380,7 +380,8 @@ service cloud.firestore {
       return data.keys().hasAll([
           'empresaNombre', 'empresaNrt', 'empresaDireccion', 'empresaCp',
           'empresaPais', 'empresaTelefono', 'pdv', 'serie', 'tiposIgi',
-          'preciosConIgi', 'anchoPapelDefecto', 'anchoImprimible80', 'anchoImprimible58',
+          'preciosConIgi', 'reglaRedondeo', 'mostrarDesgloseIgi',
+          'anchoPapelDefecto', 'anchoImprimible80', 'anchoImprimible58',
           'mostrarOP', 'mostrarPedidoEnLinea', 'mostrarDocumentoNoFiscal',
           'textoDocumentoNoFiscal', 'mostrarEtiquetaCopia', 'textoCopia', 'textoPie',
           'actualizadoEn'
@@ -388,7 +389,8 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'empresaNombre', 'empresaNrt', 'empresaDireccion', 'empresaCp',
           'empresaPais', 'empresaTelefono', 'pdv', 'serie', 'tiposIgi',
-          'preciosConIgi', 'anchoPapelDefecto', 'anchoImprimible80', 'anchoImprimible58',
+          'preciosConIgi', 'reglaRedondeo', 'mostrarDesgloseIgi',
+          'anchoPapelDefecto', 'anchoImprimible80', 'anchoImprimible58',
           'mostrarOP', 'mostrarPedidoEnLinea', 'mostrarDocumentoNoFiscal',
           'textoDocumentoNoFiscal', 'mostrarEtiquetaCopia', 'textoCopia', 'textoPie',
           'logoDataUrl', 'actualizadoPor', 'actualizadoEn'
@@ -404,6 +406,8 @@ service cloud.firestore {
         && data.tiposIgi is list && data.tiposIgi.size() >= 1 && data.tiposIgi.size() <= 10
         && data.tiposIgi[0] is number && data.tiposIgi[0] >= 0 && data.tiposIgi[0] <= 100
         && data.preciosConIgi is bool
+        && data.reglaRedondeo is string && data.reglaRedondeo in ['0.10', '0.05', '1.00', 'ninguno']
+        && data.mostrarDesgloseIgi is bool
         && data.anchoPapelDefecto is int && data.anchoPapelDefecto in [80, 58]
         && data.anchoImprimible80 is number && data.anchoImprimible80 >= 40 && data.anchoImprimible80 <= 80
         && data.anchoImprimible58 is number && data.anchoImprimible58 >= 30 && data.anchoImprimible58 <= 58
@@ -440,9 +444,9 @@ service cloud.firestore {
 
     function isValidDesgloseIgiTicket(g) {
       return g is map
-        && g.keys().hasAll(['tipo', 'baseCent', 'cuotaCent'])
-        && g.keys().hasOnly(['tipo', 'baseCent', 'cuotaCent'])
-        && g.tipo is number && g.tipo >= 0 && g.tipo <= 100
+        && g.keys().hasAll(['tipoIgi', 'baseCent', 'cuotaCent'])
+        && g.keys().hasOnly(['tipoIgi', 'baseCent', 'cuotaCent'])
+        && g.tipoIgi is number && g.tipoIgi >= 0 && g.tipoIgi <= 100
         && g.baseCent is int && g.baseCent >= 0
         && g.cuotaCent is int && g.cuotaCent >= 0;
     }
@@ -460,12 +464,18 @@ service cloud.firestore {
     function isValidTicketEnvio(data) {
       return data.keys().hasAll([
           'envioId', 'envioReferencia', 'numero', 'serie', 'anio', 'correlativo',
-          'fecha', 'lineas', 'formaPago', 'anchoPapel', 'totalCent', 'desgloseIgi',
+          'fecha', 'lineas', 'formaPago', 'anchoPapel',
+          'preciosConIgi', 'reglaRedondeo',
+          'baseTotalCent', 'igiTotalCent', 'totalAntesRedondeoCent', 'redondeoCent',
+          'totalCent', 'desgloseIgi',
           'atendidoPor', 'creadoPor', 'creadoEn', 'actualizadoEn', 'impresiones'
         ])
         && data.keys().hasOnly([
           'envioId', 'envioReferencia', 'numero', 'serie', 'anio', 'correlativo',
-          'fecha', 'lineas', 'formaPago', 'anchoPapel', 'totalCent', 'desgloseIgi',
+          'fecha', 'lineas', 'formaPago', 'anchoPapel',
+          'preciosConIgi', 'reglaRedondeo',
+          'baseTotalCent', 'igiTotalCent', 'totalAntesRedondeoCent', 'redondeoCent',
+          'totalCent', 'desgloseIgi',
           'atendidoPor', 'creadoPor', 'creadoEn', 'actualizadoEn', 'impresiones'
         ])
         && data.envioId is int && data.envioId > 0
@@ -480,9 +490,17 @@ service cloud.firestore {
         && isValidLineaTicket(data.lineas[data.lineas.size() - 1])
         && data.formaPago is string && data.formaPago.size() <= 60
         && data.anchoPapel is int && data.anchoPapel in [80, 58]
+        && data.preciosConIgi is bool
+        && data.reglaRedondeo is string && data.reglaRedondeo in ['0.10', '0.05', '1.00', 'ninguno']
+        && data.baseTotalCent is int && data.baseTotalCent >= 0
+        && data.igiTotalCent is int && data.igiTotalCent >= 0
+        && data.totalAntesRedondeoCent is int && data.totalAntesRedondeoCent >= 0
+        && data.redondeoCent is int && data.redondeoCent >= -99 && data.redondeoCent <= 99
         && data.totalCent is int && data.totalCent >= 0
+        && data.totalCent == data.totalAntesRedondeoCent + data.redondeoCent
         && data.desgloseIgi is list && data.desgloseIgi.size() >= 1 && data.desgloseIgi.size() <= 6
         && isValidDesgloseIgiTicket(data.desgloseIgi[0])
+        && isValidDesgloseIgiTicket(data.desgloseIgi[data.desgloseIgi.size() - 1])
         && data.atendidoPor is string && data.atendidoPor.size() >= 1 && data.atendidoPor.size() <= 120
         && data.creadoPor is string && data.creadoPor.size() >= 1 && data.creadoPor.size() <= 128
         && data.creadoEn is timestamp
@@ -550,9 +568,12 @@ service cloud.firestore {
       allow create: if isSignedIn()
         && hasOperadorOrAdminRole()
         && incoming().keys().hasAll(['ultimoPeriodo', 'actualizadoEn'])
+        && incoming().keys().size() == 3
         && incoming().ultimoPeriodo is string
         && incoming().ultimoPeriodo.matches('^20[0-9]{2}-[A-Z0-9_\\\\-]{1,16}$')
-        && incoming().keys().hasOnly([incoming().ultimoPeriodo, 'ultimoPeriodo', 'actualizadoEn'])
+        && incoming().ultimoPeriodo != 'ultimoPeriodo'
+        && incoming().ultimoPeriodo != 'actualizadoEn'
+        && incoming().ultimoPeriodo in incoming().keys()
         && incoming()[incoming().ultimoPeriodo] is int
         && incoming()[incoming().ultimoPeriodo] == 1
         && incoming().actualizadoEn == request.time;
@@ -560,7 +581,17 @@ service cloud.firestore {
         && hasOperadorOrAdminRole()
         && incoming().ultimoPeriodo is string
         && incoming().ultimoPeriodo.matches('^20[0-9]{2}-[A-Z0-9_\\\\-]{1,16}$')
-        && incoming().diff(existing()).affectedKeys().hasOnly([incoming().ultimoPeriodo, 'ultimoPeriodo', 'actualizadoEn'])
+        && incoming().ultimoPeriodo != 'ultimoPeriodo'
+        && incoming().ultimoPeriodo != 'actualizadoEn'
+        && incoming().ultimoPeriodo in incoming().diff(existing()).affectedKeys()
+        && 'actualizadoEn' in incoming().diff(existing()).affectedKeys()
+        && (
+          incoming().diff(existing()).affectedKeys().size() == 2 ||
+          (
+            incoming().diff(existing()).affectedKeys().size() == 3
+            && 'ultimoPeriodo' in incoming().diff(existing()).affectedKeys()
+          )
+        )
         && incoming()[incoming().ultimoPeriodo] is int
         && (
           (incoming().ultimoPeriodo in existing()
@@ -777,9 +808,10 @@ service cloud.firestore {
 
       allow create: if isSignedIn()
         && isValidId(envioId)
+        && envioId.matches('^[1-9][0-9]{0,11}$')
         && hasOperadorOrAdminRole()
         && isValidTicketEnvio(incoming())
-        && string(incoming().envioId) == envioId
+        && incoming().envioId == int(envioId)
         && incoming().creadoPor == request.auth.uid
         && incoming().creadoEn == request.time
         && incoming().actualizadoEn == request.time;
@@ -787,7 +819,6 @@ service cloud.firestore {
       allow update: if isSignedIn()
         && isValidId(envioId)
         && hasOperadorOrAdminRole()
-        && isValidTicketEnvio(incoming())
         && incoming().envioId == existing().envioId
         && incoming().numero == existing().numero
         && incoming().serie == existing().serie
@@ -800,12 +831,26 @@ service cloud.firestore {
         && (
           (
             incoming().diff(existing()).affectedKeys().hasOnly(['impresiones', 'anchoPapel', 'actualizadoEn'])
+            && incoming().anchoPapel is int && incoming().anchoPapel in [80, 58]
+            && incoming().impresiones is list
             && incoming().impresiones.size() >= existing().impresiones.size()
             && incoming().impresiones.size() <= 50
+            && (incoming().impresiones.size() == 0 || isValidImpresionTicket(incoming().impresiones[incoming().impresiones.size() - 1]))
+            && (
+              !existing().keys().hasAll([
+                'preciosConIgi', 'reglaRedondeo',
+                'baseTotalCent', 'igiTotalCent', 'totalAntesRedondeoCent', 'redondeoCent'
+              ])
+              || isValidTicketEnvio(incoming())
+            )
           ) ||
           (
-            incoming().diff(existing()).affectedKeys().hasOnly([
-              'lineas', 'formaPago', 'anchoPapel', 'totalCent', 'desgloseIgi', 'actualizadoEn'
+            isValidTicketEnvio(incoming())
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'lineas', 'formaPago', 'anchoPapel',
+              'preciosConIgi', 'reglaRedondeo',
+              'baseTotalCent', 'igiTotalCent', 'totalAntesRedondeoCent', 'redondeoCent',
+              'totalCent', 'desgloseIgi', 'actualizadoEn'
             ])
             && (
               isAdmin() || (
@@ -1035,7 +1080,11 @@ export const UsuariosView: React.FC = () => {
             : `Rol: ${etiquetaRol(nuevoRol)} · Acceso inmediato`,
       });
     } catch (error) {
-      handleFirestoreError(error, OperationType.CREATE, `users/${uidCreado}`);
+      try {
+        handleFirestoreError(error, OperationType.CREATE, `users/${uidCreado}`);
+      } catch (wrapped) {
+        setErrorSnapshot(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
+      }
     } finally {
       setCreando(false);
     }
@@ -1089,7 +1138,11 @@ export const UsuariosView: React.FC = () => {
       setModalPersonaTarget(null);
     } catch (error) {
       setModalPersonaTarget((prev) => (prev ? { ...prev, guardando: false } : prev));
-      handleFirestoreError(error, OperationType.UPDATE, `users/${modalPersonaTarget.user.uid}`);
+      try {
+        handleFirestoreError(error, OperationType.UPDATE, `users/${modalPersonaTarget.user.uid}`);
+      } catch (wrapped) {
+        setErrorSnapshot(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
+      }
     }
   };
 
@@ -1112,7 +1165,11 @@ export const UsuariosView: React.FC = () => {
         descripcion: `Ahora es ${etiquetaRol(rolNuevo)}`,
       });
     } catch (error) {
-      handleFirestoreError(error, OperationType.UPDATE, `users/${target.uid}`);
+      try {
+        handleFirestoreError(error, OperationType.UPDATE, `users/${target.uid}`);
+      } catch (wrapped) {
+        setErrorSnapshot(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
+      }
     }
   };
 
@@ -1131,7 +1188,11 @@ export const UsuariosView: React.FC = () => {
           : `Usuario @${target.usuario} desactivado`,
       });
     } catch (error) {
-      handleFirestoreError(error, OperationType.UPDATE, `users/${target.uid}`);
+      try {
+        handleFirestoreError(error, OperationType.UPDATE, `users/${target.uid}`);
+      } catch (wrapped) {
+        setErrorSnapshot(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
+      }
     }
   };
 

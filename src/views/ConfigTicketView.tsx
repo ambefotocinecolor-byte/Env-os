@@ -14,12 +14,18 @@ import {
 import { useAuth } from '../context/AuthContext';
 import { usePedidos } from '../context/PedidosContext';
 import {
+  normalizarReglaRedondeo,
   normalizarTipoIgi,
   procesarLogoBlancoNegro,
   sanitizarConfigTicket,
   sanitizarSerieTicket,
 } from '../services/tickets';
-import { AnchoPapelTicket, ConfigTicket, TIPOS_IGI_DEFECTO } from '../types/pedido';
+import {
+  AnchoPapelTicket,
+  ConfigTicket,
+  REGLAS_REDONDEO_TICKET,
+  TIPOS_IGI_DEFECTO,
+} from '../types/pedido';
 import {
   generarDocumentoHtmlTicketPrueba,
   imprimirHtmlTicketAislado,
@@ -137,6 +143,8 @@ export const ConfigTicketView: React.FC = () => {
     setGuardando(true);
     try {
       await guardarConfigTicket(form);
+    } catch {
+      // El toast con el detalle del error ya se muestra desde guardarConfigTicket
     } finally {
       setGuardando(false);
     }
@@ -464,15 +472,44 @@ export const ConfigTicketView: React.FC = () => {
               </button>
             </div>
 
-            <label className="mt-4 flex cursor-pointer items-center gap-2 text-xs font-medium text-slate-700 dark:text-slate-300">
-              <input
-                type="checkbox"
-                checked={form.preciosConIgi}
-                onChange={(e) => setForm((p) => ({ ...p, preciosConIgi: e.target.checked }))}
-                className="h-4 w-4 rounded border-slate-300 text-blue-600"
-              />
-              <span>Los precios unitarios introducidos ya incluyen IGI</span>
-            </label>
+            <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                  Los precios unitarios por defecto son
+                </label>
+                <select
+                  value={form.preciosConIgi ? 'con' : 'sin'}
+                  onChange={(e) =>
+                    setForm((p) => ({ ...p, preciosConIgi: e.target.value === 'con' }))
+                  }
+                  className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-xs font-medium text-slate-900 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+                >
+                  <option value="sin">Sin IGI (por defecto)</option>
+                  <option value="con">Con IGI incluido</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                  Regla de redondeo del total
+                </label>
+                <select
+                  value={form.reglaRedondeo}
+                  onChange={(e) =>
+                    setForm((p) => ({
+                      ...p,
+                      reglaRedondeo: normalizarReglaRedondeo(e.target.value),
+                    }))
+                  }
+                  className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-xs font-medium text-slate-900 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+                >
+                  {REGLAS_REDONDEO_TICKET.map((r) => (
+                    <option key={r.valor} value={r.valor}>
+                      {r.etiqueta}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
           </div>
 
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
@@ -531,6 +568,17 @@ export const ConfigTicketView: React.FC = () => {
 
         <div className="mt-5 grid grid-cols-1 gap-4 border-t border-slate-200 pt-4 sm:grid-cols-2 dark:border-slate-800">
           <div className="space-y-2.5">
+            <label className="flex cursor-pointer items-center gap-2 text-xs font-medium text-slate-700 dark:text-slate-300">
+              <input
+                type="checkbox"
+                checked={form.mostrarDesgloseIgi}
+                onChange={(e) =>
+                  setForm((p) => ({ ...p, mostrarDesgloseIgi: e.target.checked }))
+                }
+                className="h-4 w-4 rounded border-slate-300 text-blue-600"
+              />
+              <span>Mostrar tabla de desglose de IGI al final del ticket</span>
+            </label>
             <label className="flex cursor-pointer items-center gap-2 text-xs font-medium text-slate-700 dark:text-slate-300">
               <input
                 type="checkbox"

@@ -5,6 +5,7 @@ import {
   DesgloseIgiTicket,
   ImpresionTicket,
   LineaTicketEnvio,
+  ReglaRedondeoTicket,
   TIPOS_IGI_DEFECTO,
 } from '../types/pedido';
 
@@ -26,6 +27,18 @@ export interface EntradaLineaTicket {
   manual: boolean;
 }
 
+export interface ResultadoCalculoTicket {
+  lineas: LineaTicketEnvio[];
+  desgloseIgi: DesgloseIgiTicket[];
+  preciosConIgi: boolean;
+  reglaRedondeo: ReglaRedondeoTicket;
+  baseTotalCent: number;
+  igiTotalCent: number;
+  totalAntesRedondeoCent: number;
+  redondeoCent: number;
+  totalCent: number;
+}
+
 export function eurosACentimos(euros: number): number {
   if (!Number.isFinite(euros) || euros < 0) return 0;
   return Math.round(euros * 100);
@@ -42,9 +55,23 @@ export function normalizarDescuento(descuento: number | undefined): number {
   return Math.round(acotado * 100) / 100;
 }
 
-export function normalizarTipoIgi(tipoIgi: number | undefined): number {
+/**
+ * Convierte un porcentaje de IGI a décimas enteras (4,5 % -> 45).
+ */
+export function tipoIgiADecimas(tipoIgi: number | undefined): number {
   if (typeof tipoIgi !== 'number' || !Number.isFinite(tipoIgi) || tipoIgi < 0) return 0;
-  return Math.round(Math.min(100, tipoIgi) * 100) / 100;
+  return Math.round(Math.min(100, tipoIgi) * 10);
+}
+
+export function normalizarTipoIgi(tipoIgi: number | undefined): number {
+  return tipoIgiADecimas(tipoIgi) / 10;
+}
+
+export function normalizarReglaRedondeo(regla: unknown): ReglaRedondeoTicket {
+  if (regla === '0.10' || regla === '0.05' || regla === '1.00' || regla === 'ninguno') {
+    return regla;
+  }
+  return CONFIG_TICKET_DEFECTO.reglaRedondeo;
 }
 
 export function normalizarUnidadesTicket(unidades: number): number {
@@ -52,15 +79,20 @@ export function normalizarUnidadesTicket(unidades: number): number {
   return Math.round(unidades * 100) / 100;
 }
 
+/**
+ * Redondeo mitad hacia arriba de unidades × precioCent × (1 - descuento/100)
+ * usando exclusivamente aritmética entera.
+ */
 export function calcularImporteLineaCentimos(
   unidades: number,
   precioCent: number,
   descuento: number
 ): number {
-  const uds = normalizarUnidadesTicket(unidades);
+  const udsCent = Math.round(normalizarUnidadesTicket(unidades) * 100);
   const precio = Math.max(0, Math.round(precioCent));
-  const dto = normalizarDescuento(descuento);
-  return Math.round(uds * precio * (1 - dto / 100));
+  const dtoCentimosPorciento = Math.round(normalizarDescuento(descuento) * 100); // 0..10000
+  const num = BigInt(udsCent) * BigInt(precio) * BigInt(10000 - dtoCentimosPorciento);
+  return Number((num + 500000n) / 1000000n);
 }
 
 export function crearLineaTicketDesdeEntrada(entrada: EntradaLineaTicket): LineaTicketEnvio {
@@ -124,63 +156,109 @@ export function sanitizarLineaTicket(linea: LineaTicketEnvio): LineaTicketEnvio 
   return limpia;
 }
 
+export function aplicarReglaRedondeoCentimos(
+  totalAntesCent: number,
+  regla: ReglaRedondeoTicket
+): number {
+  const t = Math.max(0, Math.trunc(totalAntesCent));
+  switch (regla) {
+    case '0.05':
+      return Math.floor((t + 2) / 5) * 5;
+    case '0.10':
+      return Math.floor((t + 5) / 10) * 10;
+    case '1.00':
+      return Math.floor((t + 50) / 100) * 100;
+    case 'ninguno':
+    default:
+      return t;
+  }
+}
+
 export function calcularDesgloseYTotalTicket(
   lineasRaw: LineaTicketEnvio[],
-  preciosConIgi = true
-): {
-  lineas: LineaTicketEnvio[];
-  desgloseIgi: DesgloseIgiTicket[];
-  totalCent: number;
-  totalBaseCent: number;
-  totalCuotaCent: number;
-} {
+  preciosConIgi = false,
+  reglaRedondeo: ReglaRedondeoTicket = '0.10'
+): ResultadoCalculoTicket {
+  const regla = normalizarReglaRedondeo(reglaRedondeo);
   const lineas = lineasRaw.slice(0, MAX_LINEAS_TICKET).map(sanitizarLineaTicket);
-  const acumuladoPorTipo = new Map<number, number>();
+  const acumuladoPorDecimas = new Map<number, number>();
 
   for (const l of lineas) {
-    acumuladoPorTipo.set(l.tipoIgi, (acumuladoPorTipo.get(l.tipoIgi) || 0) + l.importeCent);
+    const decimas = tipoIgiADecimas(l.tipoIgi);
+    acumuladoPorDecimas.set(decimas, (acumuladoPorDecimas.get(decimas) || 0) + l.importeCent);
   }
 
-  const tiposOrdenados = Array.from(acumuladoPorTipo.keys())
+  const decimasOrdenadas = Array.from(acumuladoPorDecimas.keys())
     .sort((a, b) => a - b)
     .slice(0, MAX_GRUPOS_IGI_TICKET);
 
   const desgloseIgi: DesgloseIgiTicket[] = [];
-  let totalBaseCent = 0;
-  let totalCuotaCent = 0;
-  let totalCent = 0;
+  let baseTotalCent = 0;
+  let igiTotalCent = 0;
 
-  for (const tipo of tiposOrdenados) {
-    const subtotalGrupoCent = acumuladoPorTipo.get(tipo) || 0;
+  for (const decimas of decimasOrdenadas) {
+    const tipoIgi = decimas / 10;
+    const subtotalGrupoCent = acumuladoPorDecimas.get(decimas) || 0;
     let baseCent: number;
     let cuotaCent: number;
+
     if (preciosConIgi) {
-      baseCent =
-        tipo === 0 ? subtotalGrupoCent : Math.round(subtotalGrupoCent / (1 + tipo / 100));
+      if (decimas === 0) {
+        baseCent = subtotalGrupoCent;
+      } else {
+        const denom = 1000 + decimas;
+        baseCent = Number(
+          (BigInt(subtotalGrupoCent) * 2000n + BigInt(denom)) / (2n * BigInt(denom))
+        );
+      }
       cuotaCent = subtotalGrupoCent - baseCent;
-      totalCent += subtotalGrupoCent;
     } else {
       baseCent = subtotalGrupoCent;
-      cuotaCent = tipo === 0 ? 0 : Math.round(subtotalGrupoCent * (tipo / 100));
-      totalCent += baseCent + cuotaCent;
+      cuotaCent = decimas === 0 ? 0 : Math.floor((baseCent * decimas + 500) / 1000);
     }
 
-    desgloseIgi.push({ tipo, baseCent, cuotaCent });
-    totalBaseCent += baseCent;
-    totalCuotaCent += cuotaCent;
+    desgloseIgi.push({ tipoIgi, baseCent, cuotaCent });
+    baseTotalCent += baseCent;
+    igiTotalCent += cuotaCent;
   }
+
+  const totalAntesRedondeoCent = baseTotalCent + igiTotalCent;
+  const totalCent = aplicarReglaRedondeoCentimos(totalAntesRedondeoCent, regla);
+  const redondeoCent = totalCent - totalAntesRedondeoCent;
 
   return {
     lineas,
     desgloseIgi,
+    preciosConIgi,
+    reglaRedondeo: regla,
+    baseTotalCent,
+    igiTotalCent,
+    totalAntesRedondeoCent,
+    redondeoCent,
     totalCent,
-    totalBaseCent,
-    totalCuotaCent,
   };
 }
 
 /**
- * Formato español con coma decimal y SIN separador de miles (p. ej. "645,00").
+ * Normaliza entradas del desglose IGI (compatibilidad con tickets antiguos con campo `tipo`).
+ */
+export function normalizarDesgloseIgiLista(
+  desglose: Array<{ tipoIgi?: number; tipo?: number; baseCent: number; cuotaCent: number }>
+): DesgloseIgiTicket[] {
+  return (desglose || []).map((g) => ({
+    tipoIgi: normalizarTipoIgi(g.tipoIgi ?? g.tipo ?? 0),
+    baseCent: Math.max(0, Math.round(Number(g.baseCent) || 0)),
+    cuotaCent: Math.max(0, Math.round(Number(g.cuotaCent) || 0)),
+  }));
+}
+
+export function formatearPorcentajeIgiTicket(tipoIgi: number): string {
+  const norm = normalizarTipoIgi(tipoIgi);
+  return Number.isInteger(norm) ? String(norm) : String(norm).replace('.', ',');
+}
+
+/**
+ * Formato español con coma decimal y SIN separador de miles (p. ej. "645,00" o "-0,03").
  */
 export function formatearImporteTicket(centimos: number): string {
   const signo = centimos < 0 ? '-' : '';
@@ -188,6 +266,12 @@ export function formatearImporteTicket(centimos: number): string {
   const euros = Math.floor(abs / 100);
   const cents = String(abs % 100).padStart(2, '0');
   return `${signo}${euros},${cents}`;
+}
+
+export function formatearRedondeoTicket(centimos: number): string {
+  const val = Math.round(centimos);
+  if (val > 0) return `+${formatearImporteTicket(val)}`;
+  return formatearImporteTicket(val);
 }
 
 export function formatearNumeroDecimalTicket(valor: number, decimales = 2): string {
@@ -310,6 +394,11 @@ export function sanitizarConfigTicket(raw?: Partial<ConfigTicket> | null): Confi
     tiposIgi: tiposLimpios.length > 0 ? tiposLimpios : [...TIPOS_IGI_DEFECTO],
     preciosConIgi:
       typeof src.preciosConIgi === 'boolean' ? src.preciosConIgi : base.preciosConIgi,
+    reglaRedondeo: normalizarReglaRedondeo(src.reglaRedondeo),
+    mostrarDesgloseIgi:
+      typeof src.mostrarDesgloseIgi === 'boolean'
+        ? src.mostrarDesgloseIgi
+        : base.mostrarDesgloseIgi,
     anchoPapelDefecto: anchoDefecto,
     anchoImprimible80:
       Number.isFinite(imp80) && imp80 >= 40 && imp80 <= 80

@@ -180,6 +180,9 @@ export const EnviosView: React.FC = () => {
   const [editandoTicket, setEditandoTicket] = useState(false);
   const [guardandoTicket, setGuardandoTicket] = useState(false);
   const [ticketFormaPagoEdit, setTicketFormaPagoEdit] = useState('');
+  const [ticketPreciosConIgiEdit, setTicketPreciosConIgiEdit] = useState<boolean>(
+    configTicket.preciosConIgi
+  );
   const [ticketAnchoEdit, setTicketAnchoEdit] = useState<AnchoPapelTicket>(
     configTicket.anchoPapelDefecto
   );
@@ -1192,6 +1195,11 @@ export const EnviosView: React.FC = () => {
                       : configTicket.tiposIgi[0] ?? 4.5;
                     if (ticketActual) {
                       setTicketFormaPagoEdit(ticketActual.formaPago || '');
+                      setTicketPreciosConIgiEdit(
+                        typeof ticketActual.preciosConIgi === 'boolean'
+                          ? ticketActual.preciosConIgi
+                          : configTicket.preciosConIgi
+                      );
                       setTicketAnchoEdit(ticketActual.anchoPapel === 58 ? 58 : 80);
                       setTicketFilasEdit(
                         ticketActual.lineas.map((l, idx) => ({
@@ -1209,6 +1217,7 @@ export const EnviosView: React.FC = () => {
                       );
                     } else {
                       setTicketFormaPagoEdit('');
+                      setTicketPreciosConIgiEdit(Boolean(configTicket.preciosConIgi));
                       setTicketAnchoEdit(configTicket.anchoPapelDefecto);
                       setTicketFilasEdit(
                         (envioActual.bultos || []).slice(0, MAX_LINEAS_TICKET).map((b, idx) => ({
@@ -1378,7 +1387,20 @@ export const EnviosView: React.FC = () => {
                 ))}
               </div>
 
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                    Los precios son
+                  </label>
+                  <select
+                    value={ticketPreciosConIgiEdit ? 'con' : 'sin'}
+                    onChange={(e) => setTicketPreciosConIgiEdit(e.target.value === 'con')}
+                    className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                  >
+                    <option value="sin">Sin IGI (por defecto)</option>
+                    <option value="con">Con IGI incluido</option>
+                  </select>
+                </div>
                 <div>
                   <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400">
                     Forma de pago
@@ -1469,7 +1491,8 @@ export const EnviosView: React.FC = () => {
                       }
                       const calc = calcularDesgloseYTotalTicket(
                         lineasFinales,
-                        configTicket.preciosConIgi
+                        ticketPreciosConIgiEdit,
+                        configTicket.reglaRedondeo
                       );
                       setGuardandoTicket(true);
                       try {
@@ -1479,8 +1502,11 @@ export const EnviosView: React.FC = () => {
                           lineas: calc.lineas,
                           formaPago: ticketFormaPagoEdit,
                           anchoPapel: ticketAnchoEdit,
+                          preciosConIgi: ticketPreciosConIgiEdit,
                         });
                         setEditandoTicket(false);
+                      } catch {
+                        // El error ya se notifica con toast desde guardarTicketEnvio
                       } finally {
                         setGuardandoTicket(false);
                       }

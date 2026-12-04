@@ -4,6 +4,7 @@ import {
   ConfigTicket,
   DesgloseIgiTicket,
   LineaTicketEnvio,
+  ReglaRedondeoTicket,
   TicketEnvio,
 } from '../types/pedido';
 import {
@@ -11,6 +12,9 @@ import {
   formatearFechaHoraAndorra,
   formatearImporteTicket,
   formatearNumeroDecimalTicket,
+  formatearPorcentajeIgiTicket,
+  formatearRedondeoTicket,
+  normalizarDesgloseIgiLista,
   sanitizarConfigTicket,
 } from '../services/tickets';
 
@@ -23,6 +27,12 @@ export interface DatosVistaTicket {
   lineas: LineaTicketEnvio[];
   formaPago: string;
   anchoPapel: AnchoPapelTicket;
+  preciosConIgi?: boolean;
+  reglaRedondeo?: ReglaRedondeoTicket;
+  baseTotalCent?: number;
+  igiTotalCent?: number;
+  totalAntesRedondeoCent?: number;
+  redondeoCent?: number;
   totalCent?: number;
   desgloseIgi?: DesgloseIgiTicket[];
   atendidoPor: string;
@@ -195,6 +205,17 @@ function obtenerCssBaseImpresion(anchoPapel: AnchoPapelTicket, anchoImprimible: 
       margin: 5px 0;
       height: 0;
     }
+    .totales-bloque {
+      font-weight: 400;
+      font-size: ${fsSmall};
+      line-height: 1.4;
+      padding: 1px 0;
+    }
+    .totales-linea {
+      display: flex;
+      justify-content: space-between;
+      gap: 6px;
+    }
     .total-row {
       display: flex;
       justify-content: space-between;
@@ -278,14 +299,33 @@ export function generarDocumentoHtmlTicket(
   const anchoImprimible = obtenerAnchoImprimible(cfg, anchoPapel);
   const { fecha, hora } = formatearFechaHoraAndorra(datos.fecha);
 
-  const calc = calcularDesgloseYTotalTicket(datos.lineas, cfg.preciosConIgi);
-  const lineas = calc.lineas;
-  const totalCent = typeof datos.totalCent === 'number' ? datos.totalCent : calc.totalCent;
-  const desglose =
-    datos.desgloseIgi && datos.desgloseIgi.length > 0 ? datos.desgloseIgi : calc.desgloseIgi;
+  const preciosConIgiEfectivo =
+    typeof datos.preciosConIgi === 'boolean' ? datos.preciosConIgi : cfg.preciosConIgi;
+  const reglaEfectiva = datos.reglaRedondeo || cfg.reglaRedondeo;
 
-  const totalBaseCent = desglose.reduce((acc, d) => acc + d.baseCent, 0);
-  const totalCuotaCent = desglose.reduce((acc, d) => acc + d.cuotaCent, 0);
+  const calc = calcularDesgloseYTotalTicket(
+    datos.lineas,
+    preciosConIgiEfectivo,
+    reglaEfectiva
+  );
+  const lineas = calc.lineas;
+  const desglose =
+    datos.desgloseIgi && datos.desgloseIgi.length > 0
+      ? normalizarDesgloseIgiLista(datos.desgloseIgi)
+      : calc.desgloseIgi;
+
+  const totalBaseCent =
+    typeof datos.baseTotalCent === 'number'
+      ? datos.baseTotalCent
+      : desglose.reduce((acc, d) => acc + d.baseCent, 0);
+  const totalCuotaCent =
+    typeof datos.igiTotalCent === 'number'
+      ? datos.igiTotalCent
+      : desglose.reduce((acc, d) => acc + d.cuotaCent, 0);
+  const redondeoCent =
+    typeof datos.redondeoCent === 'number' ? datos.redondeoCent : calc.redondeoCent;
+  const totalCent = typeof datos.totalCent === 'number' ? datos.totalCent : calc.totalCent;
+
   const hayDescuento = lineas.some((l) => l.descuento > 0);
   const barcodeSvg =
     !datos.esProvisional && datos.numero ? generarCodigoBarrasSvgString(datos.numero) : '';
@@ -294,7 +334,10 @@ export function generarDocumentoHtmlTicket(
 
   const filasHtml = lineas
     .map((l) => {
-      const dtoTxt = l.descuento > 0 ? `-${formatearNumeroDecimalTicket(l.descuento, l.descuento % 1 === 0 ? 0 : 2)}%` : '';
+      const dtoTxt =
+        l.descuento > 0
+          ? `-${formatearNumeroDecimalTicket(l.descuento, l.descuento % 1 === 0 ? 0 : 2)}%`
+          : '';
       const subPedido =
         cfg.mostrarPedidoEnLinea && !l.manual && l.pedidoId
           ? `<tr><td colspan="${hayDescuento ? 5 : 4}" class="item-subline">Ped. #${escapeHtml(
@@ -321,11 +364,23 @@ export function generarDocumentoHtmlTicket(
     })
     .join('');
 
+  const lineasIgiTotalesHtml = desglose
+    .filter((g) => g.baseCent > 0)
+    .map(
+      (g) => `
+      <div class="totales-linea">
+        <span>IGI ${escapeHtml(formatearPorcentajeIgiTicket(g.tipoIgi))} %</span>
+        <span>${escapeHtml(formatearImporteTicket(g.cuotaCent))}</span>
+      </div>
+    `
+    )
+    .join('');
+
   const desgloseHtml = desglose
     .map(
       (g) => `
       <tr>
-        <td>${escapeHtml(formatearNumeroDecimalTicket(g.tipo, 2))}</td>
+        <td>${escapeHtml(formatearNumeroDecimalTicket(g.tipoIgi, 2))}</td>
         <td>${escapeHtml(formatearImporteTicket(g.baseCent))}</td>
         <td>${escapeHtml(formatearImporteTicket(g.cuotaCent))}</td>
       </tr>
@@ -391,6 +446,24 @@ export function generarDocumentoHtmlTicket(
 
     <hr class="dashed-sep" />
 
+    <div class="totales-bloque">
+      <div class="totales-linea">
+        <span>Base imponible</span>
+        <span>${escapeHtml(formatearImporteTicket(totalBaseCent))}</span>
+      </div>
+      ${lineasIgiTotalesHtml}
+      ${
+        redondeoCent !== 0
+          ? `<div class="totales-linea">
+              <span>Redondeo</span>
+              <span>${escapeHtml(formatearRedondeoTicket(redondeoCent))}</span>
+            </div>`
+          : ''
+      }
+    </div>
+
+    <hr class="dashed-sep" />
+
     <div class="total-row">
       <span>TOTAL</span>
       <span>${escapeHtml(formatearImporteTicket(totalCent))} €</span>
@@ -410,6 +483,9 @@ export function generarDocumentoHtmlTicket(
         : ''
     }
 
+    ${
+      cfg.mostrarDesgloseIgi
+        ? `
     <table class="igi-table">
       <thead>
         <tr>
@@ -427,6 +503,9 @@ export function generarDocumentoHtmlTicket(
         </tr>
       </tbody>
     </table>
+    `
+        : '<div style="margin-top:5px;"></div>'
+    }
 
     <div class="atendido-bloque">
       <div>Le ha atendido: ${escapeHtml(datos.atendidoPor)}</div>
@@ -622,8 +701,21 @@ export function ticketEnvioADatosVista(
     lineas: ticket.lineas,
     formaPago: ticket.formaPago,
     anchoPapel: ticket.anchoPapel,
+    preciosConIgi: ticket.preciosConIgi,
+    reglaRedondeo: ticket.reglaRedondeo,
+    baseTotalCent: ticket.baseTotalCent,
+    igiTotalCent: ticket.igiTotalCent,
+    totalAntesRedondeoCent: ticket.totalAntesRedondeoCent,
+    redondeoCent: ticket.redondeoCent,
     totalCent: ticket.totalCent,
-    desgloseIgi: ticket.desgloseIgi,
+    desgloseIgi: normalizarDesgloseIgiLista(
+      ticket.desgloseIgi as Array<{
+        tipoIgi?: number;
+        tipo?: number;
+        baseCent: number;
+        cuotaCent: number;
+      }>
+    ),
     atendidoPor: ticket.atendidoPor,
     esCopia: esCopia ?? (ticket.impresiones?.length || 0) > 0,
   };

@@ -36,6 +36,8 @@ import {
   centimosAEuros,
   crearLineaTicketDesdeEntrada,
   formatearImporteTicket,
+  formatearPorcentajeIgiTicket,
+  formatearRedondeoTicket,
 } from '../services/tickets';
 import {
   AnchoPapelTicket,
@@ -100,6 +102,9 @@ export const ModalGenerarEnvio: React.FC<ModalGenerarEnvioProps> = ({ abierto, o
   const [filasTicket, setFilasTicket] = useState<FilaTicketEditable[]>([]);
   const [bultosOmitidosTicket, setBultosOmitidosTicket] = useState<Set<string>>(new Set());
   const [formaPagoTicket, setFormaPagoTicket] = useState<string>('');
+  const [preciosConIgiTicket, setPreciosConIgiTicket] = useState<boolean>(
+    configTicket.preciosConIgi
+  );
   const [anchoPapelTicket, setAnchoPapelTicket] = useState<AnchoPapelTicket>(
     configTicket.anchoPapelDefecto
   );
@@ -127,6 +132,7 @@ export const ModalGenerarEnvio: React.FC<ModalGenerarEnvioProps> = ({ abierto, o
     setErrorModal('');
     setUsarTotalTicketEnEnvio(false);
     setFormaPagoTicket('');
+    setPreciosConIgiTicket(Boolean(configTicket.preciosConIgi));
     setBultosOmitidosTicket(new Set());
     setPreviewProvisional(null);
 
@@ -164,7 +170,15 @@ export const ModalGenerarEnvio: React.FC<ModalGenerarEnvioProps> = ({ abierto, o
         };
       })
     );
-  }, [abierto, seleccionBultos, configTicket.anchoPapelDefecto, igiPorDefecto, storageActivoKey, storagePapelKey]);
+  }, [
+    abierto,
+    seleccionBultos,
+    configTicket.anchoPapelDefecto,
+    configTicket.preciosConIgi,
+    igiPorDefecto,
+    storageActivoKey,
+    storagePapelKey,
+  ]);
 
   const sumaBultosCalculada = useMemo(
     () => calcularSumaBultosEnvio(bultosLocales),
@@ -315,13 +329,17 @@ export const ModalGenerarEnvio: React.FC<ModalGenerarEnvioProps> = ({ abierto, o
       );
     }
 
-    const calc = calcularDesgloseYTotalTicket(lineas, configTicket.preciosConIgi);
+    const calc = calcularDesgloseYTotalTicket(
+      lineas,
+      preciosConIgiTicket,
+      configTicket.reglaRedondeo
+    );
     return {
       lineasTicketCalculadas: calc.lineas,
       calculoTicket: calc,
       erroresFilasTicket: errores,
     };
-  }, [filasTicket, configTicket.preciosConIgi]);
+  }, [filasTicket, preciosConIgiTicket, configTicket.reglaRedondeo]);
 
   const totalTicketEuros = centimosAEuros(calculoTicket.totalCent);
 
@@ -495,6 +513,12 @@ export const ModalGenerarEnvio: React.FC<ModalGenerarEnvioProps> = ({ abierto, o
       lineas: lineasTicketCalculadas,
       formaPago: formaPagoTicket,
       anchoPapel: anchoPapelTicket,
+      preciosConIgi: preciosConIgiTicket,
+      reglaRedondeo: calculoTicket.reglaRedondeo,
+      baseTotalCent: calculoTicket.baseTotalCent,
+      igiTotalCent: calculoTicket.igiTotalCent,
+      totalAntesRedondeoCent: calculoTicket.totalAntesRedondeoCent,
+      redondeoCent: calculoTicket.redondeoCent,
       totalCent: calculoTicket.totalCent,
       desgloseIgi: calculoTicket.desgloseIgi,
       atendidoPor: nombreUsuario,
@@ -560,6 +584,7 @@ export const ModalGenerarEnvio: React.FC<ModalGenerarEnvioProps> = ({ abierto, o
                 lineas: lineasTicketCalculadas,
                 formaPago: formaPagoTicket,
                 anchoPapel: anchoPapelTicket,
+                preciosConIgi: preciosConIgiTicket,
               },
             }
           : {}),
@@ -1036,12 +1061,23 @@ export const ModalGenerarEnvio: React.FC<ModalGenerarEnvioProps> = ({ abierto, o
                   ) : (
                     <>
                       <div className="flex flex-wrap items-center justify-between gap-2">
-                        <p className="text-xs text-slate-600 dark:text-slate-400">
-                          {configTicket.preciosConIgi
-                            ? 'Precios unitarios con IGI incluido.'
-                            : 'Precios unitarios sin IGI (se sumará la cuota al total).'}{' '}
-                          El precio unitario es obligatorio en cada fila.
-                        </p>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <label
+                            htmlFor="ticket-precios-con-igi"
+                            className="text-xs font-medium text-slate-700 dark:text-slate-300"
+                          >
+                            Los precios son:
+                          </label>
+                          <select
+                            id="ticket-precios-con-igi"
+                            value={preciosConIgiTicket ? 'con' : 'sin'}
+                            onChange={(e) => setPreciosConIgiTicket(e.target.value === 'con')}
+                            className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-900 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+                          >
+                            <option value="sin">Sin IGI (por defecto)</option>
+                            <option value="con">Con IGI incluido</option>
+                          </select>
+                        </div>
                         <div className="flex items-center gap-2">
                           {bultosOmitidosTicket.size > 0 && (
                             <button
@@ -1260,16 +1296,44 @@ export const ModalGenerarEnvio: React.FC<ModalGenerarEnvioProps> = ({ abierto, o
                         </div>
                       </div>
 
-                      <div className="space-y-2 rounded-lg border border-slate-200 bg-slate-50 p-3 dark:border-slate-700 dark:bg-slate-800/50">
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div>
-                            <span className="text-xs font-semibold text-slate-600 dark:text-slate-300">
-                              Total del ticket:
-                            </span>{' '}
-                            <span className="font-mono text-base font-bold text-slate-900 tabular-nums dark:text-slate-100">
-                              {formatearImporteTicket(calculoTicket.totalCent)} €
-                            </span>
+                      <div className="space-y-2.5 rounded-lg border border-slate-200 bg-slate-50 p-3 dark:border-slate-700 dark:bg-slate-800/50">
+                        <div className="flex flex-wrap items-start justify-between gap-3">
+                          <div className="min-w-[200px] flex-1 space-y-1 text-xs">
+                            <div className="flex justify-between gap-4 text-slate-600 dark:text-slate-300">
+                              <span>Base imponible</span>
+                              <span className="font-mono tabular-nums">
+                                {formatearImporteTicket(calculoTicket.baseTotalCent)} €
+                              </span>
+                            </div>
+                            {calculoTicket.desgloseIgi
+                              .filter((g) => g.baseCent > 0)
+                              .map((g) => (
+                                <div
+                                  key={g.tipoIgi}
+                                  className="flex justify-between gap-4 text-slate-600 dark:text-slate-300"
+                                >
+                                  <span>IGI {formatearPorcentajeIgiTicket(g.tipoIgi)} %</span>
+                                  <span className="font-mono tabular-nums">
+                                    {formatearImporteTicket(g.cuotaCent)} €
+                                  </span>
+                                </div>
+                              ))}
+                            {calculoTicket.redondeoCent !== 0 && (
+                              <div className="flex justify-between gap-4 text-slate-600 dark:text-slate-300">
+                                <span>Redondeo</span>
+                                <span className="font-mono tabular-nums">
+                                  {formatearRedondeoTicket(calculoTicket.redondeoCent)} €
+                                </span>
+                              </div>
+                            )}
+                            <div className="flex justify-between gap-4 border-t border-slate-200 pt-1 text-sm font-bold text-slate-900 dark:border-slate-700 dark:text-slate-100">
+                              <span>TOTAL</span>
+                              <span className="font-mono tabular-nums">
+                                {formatearImporteTicket(calculoTicket.totalCent)} €
+                              </span>
+                            </div>
                           </div>
+
                           <button
                             type="button"
                             onClick={handleAbrirVistaPreviaProvisional}

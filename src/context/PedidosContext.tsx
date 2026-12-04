@@ -138,6 +138,7 @@ interface PedidosContextValue {
     lineas: LineaTicketEnvio[];
     formaPago: string;
     anchoPapel: AnchoPapelTicket;
+    preciosConIgi: boolean;
   }) => Promise<TicketEnvio>;
   registrarImpresionTicket: (envioId: number, anchoPapel: AnchoPapelTicket) => Promise<boolean>;
 
@@ -239,6 +240,19 @@ function sanitizarReferenciaEnvio(input: string, fechaStr: string, idEnvio: numb
     .replace(/[^A-Z0-9_-]/g, '')
     .slice(0, 32);
   return limpia || generarReferenciaEnvioAuto(fechaStr, idEnvio);
+}
+
+function esErrorPermisosFirestore(error: unknown): boolean {
+  const codigo =
+    typeof error === 'object' && error !== null && 'code' in error
+      ? String((error as { code: unknown }).code)
+      : '';
+  const msg = error instanceof Error ? error.message : String(error || '');
+  return (
+    codigo === 'permission-denied' ||
+    msg.includes('Missing or insufficient permissions') ||
+    msg.includes('PERMISSION_DENIED')
+  );
 }
 
 /**
@@ -1108,6 +1122,13 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
           titulo: 'Configuración del ticket guardada',
         });
       } catch (error) {
+        if (esErrorPermisosFirestore(error)) {
+          try {
+            handleFirestoreError(error, OperationType.WRITE, 'config/ticket');
+          } catch (wrapped) {
+            setErrorFatalFirestore(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
+          }
+        }
         const msg =
           error instanceof Error && error.message
             ? error.message
@@ -1130,6 +1151,7 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
       lineas: LineaTicketEnvio[];
       formaPago: string;
       anchoPapel: AnchoPapelTicket;
+      preciosConIgi: boolean;
     }): Promise<TicketEnvio> => {
       const uid = auth.currentUser?.uid || userProfile?.uid;
       if (!uid || !userProfile || userProfile.rol === 'nacex' || userProfile.rol === 'persona_envio') {
@@ -1172,7 +1194,11 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
             ? sanitizarConfigTicket(cfgSnap.data() as ConfigTicket)
             : sanitizarConfigTicket(configTicket);
 
-          const calc = calcularDesgloseYTotalTicket(params.lineas, cfgEfectiva.preciosConIgi);
+          const calc = calcularDesgloseYTotalTicket(
+            params.lineas,
+            Boolean(params.preciosConIgi),
+            cfgEfectiva.reglaRedondeo
+          );
           const formaPagoLimpia = String(params.formaPago || '').trim().slice(0, 60);
           const anchoLimpio: AnchoPapelTicket = params.anchoPapel === 58 ? 58 : 80;
 
@@ -1182,6 +1208,12 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
               lineas: calc.lineas,
               formaPago: formaPagoLimpia,
               anchoPapel: anchoLimpio,
+              preciosConIgi: calc.preciosConIgi,
+              reglaRedondeo: calc.reglaRedondeo,
+              baseTotalCent: calc.baseTotalCent,
+              igiTotalCent: calc.igiTotalCent,
+              totalAntesRedondeoCent: calc.totalAntesRedondeoCent,
+              redondeoCent: calc.redondeoCent,
               totalCent: calc.totalCent,
               desgloseIgi: calc.desgloseIgi,
               actualizadoEn: serverTimestamp(),
@@ -1191,6 +1223,12 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
               lineas: calc.lineas,
               formaPago: formaPagoLimpia,
               anchoPapel: anchoLimpio,
+              preciosConIgi: calc.preciosConIgi,
+              reglaRedondeo: calc.reglaRedondeo,
+              baseTotalCent: calc.baseTotalCent,
+              igiTotalCent: calc.igiTotalCent,
+              totalAntesRedondeoCent: calc.totalAntesRedondeoCent,
+              redondeoCent: calc.redondeoCent,
               totalCent: calc.totalCent,
               desgloseIgi: calc.desgloseIgi,
               actualizadoEn: ahoraTs,
@@ -1217,6 +1255,12 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
             lineas: calc.lineas,
             formaPago: formaPagoLimpia,
             anchoPapel: anchoLimpio,
+            preciosConIgi: calc.preciosConIgi,
+            reglaRedondeo: calc.reglaRedondeo,
+            baseTotalCent: calc.baseTotalCent,
+            igiTotalCent: calc.igiTotalCent,
+            totalAntesRedondeoCent: calc.totalAntesRedondeoCent,
+            redondeoCent: calc.redondeoCent,
             totalCent: calc.totalCent,
             desgloseIgi: calc.desgloseIgi,
             atendidoPor: nombreUsuario,
@@ -1254,6 +1298,13 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
         });
         return ticketFinal;
       } catch (error) {
+        if (esErrorPermisosFirestore(error)) {
+          try {
+            handleFirestoreError(error, OperationType.WRITE, `ticketsEnvio/${params.envioId}`);
+          } catch (wrapped) {
+            setErrorFatalFirestore(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
+          }
+        }
         const msg =
           error instanceof Error && error.message ? error.message : 'No se pudo guardar el ticket.';
         agregarToast({
@@ -1277,33 +1328,48 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
         .slice(0, 120);
       const anchoLimpio: AnchoPapelTicket = anchoPapel === 58 ? 58 : 80;
 
-      const esCopiaRegistrada = await runTransaction(db, async (transaction) => {
-        const ticketRef = doc(db, 'ticketsEnvio', String(envioId));
-        const snap = await transaction.get(ticketRef);
-        if (!snap.exists()) {
-          throw new Error('El ticket no existe todavía.');
-        }
-        const data = snap.data() as TicketEnvio;
-        const prevImpresiones = Array.isArray(data.impresiones) ? data.impresiones : [];
-        const copia = prevImpresiones.length > 0;
-        const nuevasImpresiones = serializarImpresionesTicket([
-          ...prevImpresiones,
-          {
-            fecha: Timestamp.now(),
-            usuario: nombreUsuario,
+      try {
+        const esCopiaRegistrada = await runTransaction(db, async (transaction) => {
+          const ticketRef = doc(db, 'ticketsEnvio', String(envioId));
+          const snap = await transaction.get(ticketRef);
+          if (!snap.exists()) {
+            throw new Error('El ticket no existe todavía.');
+          }
+          const data = snap.data() as TicketEnvio;
+          const prevImpresiones = Array.isArray(data.impresiones) ? data.impresiones : [];
+          const copia = prevImpresiones.length > 0;
+          const nuevasImpresiones = serializarImpresionesTicket([
+            ...prevImpresiones,
+            {
+              fecha: Timestamp.now(),
+              usuario: nombreUsuario,
+              anchoPapel: anchoLimpio,
+              copia,
+            },
+          ]);
+          transaction.update(ticketRef, {
+            impresiones: nuevasImpresiones,
             anchoPapel: anchoLimpio,
-            copia,
-          },
-        ]);
-        transaction.update(ticketRef, {
-          impresiones: nuevasImpresiones,
-          anchoPapel: anchoLimpio,
-          actualizadoEn: serverTimestamp(),
+            actualizadoEn: serverTimestamp(),
+          });
+          return copia;
         });
-        return copia;
-      });
 
-      return esCopiaRegistrada;
+        return esCopiaRegistrada;
+      } catch (error) {
+        if (esErrorPermisosFirestore(error)) {
+          try {
+            handleFirestoreError(error, OperationType.UPDATE, `ticketsEnvio/${envioId}`);
+          } catch (wrapped) {
+            setErrorFatalFirestore(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
+          }
+        }
+        const msg =
+          error instanceof Error && error.message
+            ? error.message
+            : 'No se pudo registrar la impresión del ticket.';
+        throw new Error(msg);
+      }
     },
     [userProfile]
   );
@@ -1557,7 +1623,8 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
             const numeroTicket = formatearNumeroTicket(anio, serie, correlativoTicket);
             const calcTicket = calcularDesgloseYTotalTicket(
               params.ticket.lineas,
-              cfgEfectiva.preciosConIgi
+              Boolean(params.ticket.preciosConIgi),
+              cfgEfectiva.reglaRedondeo
             );
 
             ticketParaGuardar = {
@@ -1571,6 +1638,12 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
               lineas: calcTicket.lineas,
               formaPago: String(params.ticket.formaPago || '').trim().slice(0, 60),
               anchoPapel: params.ticket.anchoPapel === 58 ? 58 : 80,
+              preciosConIgi: calcTicket.preciosConIgi,
+              reglaRedondeo: calcTicket.reglaRedondeo,
+              baseTotalCent: calcTicket.baseTotalCent,
+              igiTotalCent: calcTicket.igiTotalCent,
+              totalAntesRedondeoCent: calcTicket.totalAntesRedondeoCent,
+              redondeoCent: calcTicket.redondeoCent,
               totalCent: calcTicket.totalCent,
               desgloseIgi: calcTicket.desgloseIgi,
               atendidoPor: nombreUsuario,
@@ -1711,6 +1784,13 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
         return nuevoId;
       } catch (error) {
+        if (esErrorPermisosFirestore(error)) {
+          try {
+            handleFirestoreError(error, OperationType.WRITE, 'envios');
+          } catch (wrapped) {
+            setErrorFatalFirestore(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
+          }
+        }
         const mensaje =
           error instanceof Error && error.message
             ? error.message
@@ -1968,6 +2048,13 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
           titulo: `Añadidos ${agregados} ${agregados === 1 ? 'bulto' : 'bultos'} al envío #${envioId}`,
         });
       } catch (error) {
+        if (esErrorPermisosFirestore(error)) {
+          try {
+            handleFirestoreError(error, OperationType.UPDATE, `envios/${envioId}`);
+          } catch (wrapped) {
+            setErrorFatalFirestore(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
+          }
+        }
         const mensaje =
           error instanceof Error && error.message
             ? error.message
@@ -2278,6 +2365,13 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
           descripcion: `Estado: ${envioActualizado.estado}`,
         });
       } catch (error) {
+        if (esErrorPermisosFirestore(error)) {
+          try {
+            handleFirestoreError(error, OperationType.UPDATE, `envios/${envioActualizado.id}`);
+          } catch (wrapped) {
+            setErrorFatalFirestore(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
+          }
+        }
         const mensaje = traducirErrorTransaccionEntrega(error);
         agregarToast({
           tipo: 'error',
@@ -2523,6 +2617,13 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
           descripcion: 'El producto vuelve a estar disponible en su pedido de origen.',
         });
       } catch (error) {
+        if (esErrorPermisosFirestore(error)) {
+          try {
+            handleFirestoreError(error, OperationType.UPDATE, `envios/${envioId}`);
+          } catch (wrapped) {
+            setErrorFatalFirestore(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
+          }
+        }
         const mensaje =
           error instanceof Error && error.message
             ? error.message
@@ -2879,6 +2980,13 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
           descripcion: 'Los productos incluidos han quedado libres en sus pedidos de origen.',
         });
       } catch (error) {
+        if (esErrorPermisosFirestore(error)) {
+          try {
+            handleFirestoreError(error, OperationType.DELETE, `envios/${envioId}`);
+          } catch (wrapped) {
+            setErrorFatalFirestore(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
+          }
+        }
         const mensaje =
           error instanceof Error && error.message
             ? error.message

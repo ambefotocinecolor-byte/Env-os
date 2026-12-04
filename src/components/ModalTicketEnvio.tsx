@@ -6,6 +6,9 @@ import {
   formatearFechaHoraAndorra,
   formatearImporteTicket,
   formatearNumeroDecimalTicket,
+  formatearPorcentajeIgiTicket,
+  formatearRedondeoTicket,
+  normalizarDesgloseIgiLista,
   sanitizarConfigTicket,
 } from '../services/tickets';
 import { AnchoPapelTicket, ConfigTicket } from '../types/pedido';
@@ -69,6 +72,7 @@ export const ModalTicketEnvio: React.FC<ModalTicketEnvioProps> = ({
     datos?.anchoPapel === 58 ? 58 : 80
   );
   const [imprimiendo, setImprimiendo] = useState(false);
+  const [errorImpresion, setErrorImpresion] = useState('');
   const [mostrarGuia, setMostrarGuia] = useState<boolean>(() => {
     try {
       return localStorage.getItem(STORAGE_GUIA_OCULTA_KEY) !== '1';
@@ -80,6 +84,7 @@ export const ModalTicketEnvio: React.FC<ModalTicketEnvioProps> = ({
   useEffect(() => {
     if (datos) {
       setAnchoPapel(datos.anchoPapel === 58 ? 58 : 80);
+      setErrorImpresion('');
     }
   }, [datos]);
 
@@ -87,20 +92,38 @@ export const ModalTicketEnvio: React.FC<ModalTicketEnvioProps> = ({
 
   const calculo = useMemo(() => {
     if (!datos) return null;
-    const calc = calcularDesgloseYTotalTicket(datos.lineas, cfg.preciosConIgi);
-    const totalCent = typeof datos.totalCent === 'number' ? datos.totalCent : calc.totalCent;
+    const preciosConIgiEfectivo =
+      typeof datos.preciosConIgi === 'boolean' ? datos.preciosConIgi : cfg.preciosConIgi;
+    const reglaEfectiva = datos.reglaRedondeo || cfg.reglaRedondeo;
+    const calc = calcularDesgloseYTotalTicket(
+      datos.lineas,
+      preciosConIgiEfectivo,
+      reglaEfectiva
+    );
     const desglose =
-      datos.desgloseIgi && datos.desgloseIgi.length > 0 ? datos.desgloseIgi : calc.desgloseIgi;
-    const totalBaseCent = desglose.reduce((acc, d) => acc + d.baseCent, 0);
-    const totalCuotaCent = desglose.reduce((acc, d) => acc + d.cuotaCent, 0);
+      datos.desgloseIgi && datos.desgloseIgi.length > 0
+        ? normalizarDesgloseIgiLista(datos.desgloseIgi)
+        : calc.desgloseIgi;
+    const totalBaseCent =
+      typeof datos.baseTotalCent === 'number'
+        ? datos.baseTotalCent
+        : desglose.reduce((acc, d) => acc + d.baseCent, 0);
+    const totalCuotaCent =
+      typeof datos.igiTotalCent === 'number'
+        ? datos.igiTotalCent
+        : desglose.reduce((acc, d) => acc + d.cuotaCent, 0);
+    const redondeoCent =
+      typeof datos.redondeoCent === 'number' ? datos.redondeoCent : calc.redondeoCent;
+    const totalCent = typeof datos.totalCent === 'number' ? datos.totalCent : calc.totalCent;
     return {
       lineas: calc.lineas,
       totalCent,
       desglose,
       totalBaseCent,
       totalCuotaCent,
+      redondeoCent,
     };
-  }, [datos, cfg.preciosConIgi]);
+  }, [datos, cfg.preciosConIgi, cfg.reglaRedondeo]);
 
   if (!abierto || !datos || !calculo) return null;
 
@@ -122,6 +145,7 @@ export const ModalTicketEnvio: React.FC<ModalTicketEnvioProps> = ({
   const handleImprimir = async () => {
     if (datos.esProvisional || imprimiendo) return;
     setImprimiendo(true);
+    setErrorImpresion('');
     try {
       let esCopiaActual = datos.esCopia;
       if (onRegistrarImpresion) {
@@ -136,6 +160,12 @@ export const ModalTicketEnvio: React.FC<ModalTicketEnvioProps> = ({
         cfg
       );
       await imprimirHtmlTicketAislado(html);
+    } catch (err) {
+      setErrorImpresion(
+        err instanceof Error && err.message
+          ? err.message
+          : 'No se pudo registrar o imprimir el ticket.'
+      );
     } finally {
       setImprimiendo(false);
     }
@@ -492,6 +522,43 @@ export const ModalTicketEnvio: React.FC<ModalTicketEnvioProps> = ({
 
               <div
                 style={{
+                  fontWeight: 400,
+                  fontSize: es58 ? '8px' : '9.5px',
+                  lineHeight: 1.4,
+                  padding: '1px 0',
+                }}
+              >
+                <div className="flex justify-between gap-2">
+                  <span>Base imponible</span>
+                  <span>{formatearImporteTicket(calculo.totalBaseCent)}</span>
+                </div>
+                {calculo.desglose
+                  .filter((g) => g.baseCent > 0)
+                  .map((g) => (
+                    <div key={g.tipoIgi} className="flex justify-between gap-2">
+                      <span>IGI {formatearPorcentajeIgiTicket(g.tipoIgi)} %</span>
+                      <span>{formatearImporteTicket(g.cuotaCent)}</span>
+                    </div>
+                  ))}
+                {calculo.redondeoCent !== 0 && (
+                  <div className="flex justify-between gap-2">
+                    <span>Redondeo</span>
+                    <span>{formatearRedondeoTicket(calculo.redondeoCent)}</span>
+                  </div>
+                )}
+              </div>
+
+              <hr
+                style={{
+                  border: 0,
+                  borderTop: '1px dashed #000000',
+                  margin: '5px 0',
+                  height: 0,
+                }}
+              />
+
+              <div
+                style={{
                   fontSize: es58 ? '13px' : '15px',
                   padding: '2px 0',
                 }}
@@ -511,99 +578,103 @@ export const ModalTicketEnvio: React.FC<ModalTicketEnvioProps> = ({
                 </div>
               )}
 
-              <table
-                style={{
-                  width: '100%',
-                  borderCollapse: 'collapse',
-                  fontSize: es58 ? '8px' : '9.5px',
-                  marginTop: '5px',
-                  marginBottom: '6px',
-                }}
-              >
-                <thead>
-                  <tr>
-                    <th
-                      style={{
-                        borderTop: '1px solid #000000',
-                        borderBottom: '1px solid #000000',
-                        padding: '2px 1px',
-                        fontWeight: 400,
-                        textAlign: 'left',
-                      }}
-                    >
-                      %IGI
-                    </th>
-                    <th
-                      style={{
-                        borderTop: '1px solid #000000',
-                        borderBottom: '1px solid #000000',
-                        padding: '2px 1px',
-                        fontWeight: 400,
-                        textAlign: 'right',
-                      }}
-                    >
-                      Base Imponible (€)
-                    </th>
-                    <th
-                      style={{
-                        borderTop: '1px solid #000000',
-                        borderBottom: '1px solid #000000',
-                        padding: '2px 1px',
-                        fontWeight: 400,
-                        textAlign: 'right',
-                      }}
-                    >
-                      Cuota IGI (€)
-                    </th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {calculo.desglose.map((g) => (
-                    <tr key={g.tipo}>
-                      <td style={{ padding: '2px 1px', textAlign: 'left', whiteSpace: 'nowrap' }}>
-                        {formatearNumeroDecimalTicket(g.tipo, 2)}
+              {cfg.mostrarDesgloseIgi ? (
+                <table
+                  style={{
+                    width: '100%',
+                    borderCollapse: 'collapse',
+                    fontSize: es58 ? '8px' : '9.5px',
+                    marginTop: '5px',
+                    marginBottom: '6px',
+                  }}
+                >
+                  <thead>
+                    <tr>
+                      <th
+                        style={{
+                          borderTop: '1px solid #000000',
+                          borderBottom: '1px solid #000000',
+                          padding: '2px 1px',
+                          fontWeight: 400,
+                          textAlign: 'left',
+                        }}
+                      >
+                        %IGI
+                      </th>
+                      <th
+                        style={{
+                          borderTop: '1px solid #000000',
+                          borderBottom: '1px solid #000000',
+                          padding: '2px 1px',
+                          fontWeight: 400,
+                          textAlign: 'right',
+                        }}
+                      >
+                        Base Imponible (€)
+                      </th>
+                      <th
+                        style={{
+                          borderTop: '1px solid #000000',
+                          borderBottom: '1px solid #000000',
+                          padding: '2px 1px',
+                          fontWeight: 400,
+                          textAlign: 'right',
+                        }}
+                      >
+                        Cuota IGI (€)
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {calculo.desglose.map((g) => (
+                      <tr key={g.tipoIgi}>
+                        <td style={{ padding: '2px 1px', textAlign: 'left', whiteSpace: 'nowrap' }}>
+                          {formatearNumeroDecimalTicket(g.tipoIgi, 2)}
+                        </td>
+                        <td style={{ padding: '2px 1px', textAlign: 'right', whiteSpace: 'nowrap' }}>
+                          {formatearImporteTicket(g.baseCent)}
+                        </td>
+                        <td style={{ padding: '2px 1px', textAlign: 'right', whiteSpace: 'nowrap' }}>
+                          {formatearImporteTicket(g.cuotaCent)}
+                        </td>
+                      </tr>
+                    ))}
+                    <tr>
+                      <td
+                        style={{
+                          borderTop: '1px solid #000000',
+                          padding: '2px 1px 0 1px',
+                          textAlign: 'left',
+                        }}
+                      >
+                        Total
                       </td>
-                      <td style={{ padding: '2px 1px', textAlign: 'right', whiteSpace: 'nowrap' }}>
-                        {formatearImporteTicket(g.baseCent)}
+                      <td
+                        style={{
+                          borderTop: '1px solid #000000',
+                          padding: '2px 1px 0 1px',
+                          textAlign: 'right',
+                          whiteSpace: 'nowrap',
+                        }}
+                      >
+                        {formatearImporteTicket(calculo.totalBaseCent)}
                       </td>
-                      <td style={{ padding: '2px 1px', textAlign: 'right', whiteSpace: 'nowrap' }}>
-                        {formatearImporteTicket(g.cuotaCent)}
+                      <td
+                        style={{
+                          borderTop: '1px solid #000000',
+                          padding: '2px 1px 0 1px',
+                          textAlign: 'right',
+                          whiteSpace: 'nowrap',
+                        }}
+                      >
+                        {formatearImporteTicket(calculo.totalCuotaCent)}
                       </td>
                     </tr>
-                  ))}
-                  <tr>
-                    <td
-                      style={{
-                        borderTop: '1px solid #000000',
-                        padding: '2px 1px 0 1px',
-                        textAlign: 'left',
-                      }}
-                    >
-                      Total
-                    </td>
-                    <td
-                      style={{
-                        borderTop: '1px solid #000000',
-                        padding: '2px 1px 0 1px',
-                        textAlign: 'right',
-                        whiteSpace: 'nowrap',
-                      }}
-                    >
-                      {formatearImporteTicket(calculo.totalBaseCent)}
-                    </td>
-                    <td
-                      style={{
-                        borderTop: '1px solid #000000',
-                        padding: '2px 1px 0 1px',
-                        textAlign: 'right',
-                        whiteSpace: 'nowrap',
-                      }}
-                    >
-                      {formatearImporteTicket(calculo.totalCuotaCent)}
-                    </td>
-                  </tr>
-                </tbody>
-              </table>
+                  </tbody>
+                </table>
+              ) : (
+                <div style={{ marginTop: '5px' }} />
+              )}
 
               <div
                 style={{
@@ -655,6 +726,14 @@ export const ModalTicketEnvio: React.FC<ModalTicketEnvioProps> = ({
         </div>
 
         {/* Pie */}
+        {errorImpresion && (
+          <div
+            role="alert"
+            className="border-t border-red-200 bg-red-50 px-5 py-2.5 text-xs font-medium text-red-700 dark:border-red-900 dark:bg-red-950/50 dark:text-red-300"
+          >
+            {errorImpresion}
+          </div>
+        )}
         <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 bg-slate-50 px-5 py-3.5 dark:border-slate-800 dark:bg-slate-900/90">
           {datos.esProvisional ? (
             <span className="text-xs text-slate-500 dark:text-slate-400">

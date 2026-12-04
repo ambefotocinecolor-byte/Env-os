@@ -272,6 +272,15 @@ export type VistaActiva =
 
 export type AnchoPapelTicket = 80 | 58;
 
+export type ReglaRedondeoTicket = '0.10' | '0.05' | '1.00' | 'ninguno';
+
+export const REGLAS_REDONDEO_TICKET: Array<{ valor: ReglaRedondeoTicket; etiqueta: string }> = [
+  { valor: '0.10', etiqueta: 'A 0,10 €' },
+  { valor: '0.05', etiqueta: 'A 0,05 €' },
+  { valor: '1.00', etiqueta: 'A euros enteros' },
+  { valor: 'ninguno', etiqueta: 'Sin redondeo' },
+];
+
 export interface ConfigTicket {
   empresaNombre: string;
   empresaNrt: string;
@@ -283,6 +292,8 @@ export interface ConfigTicket {
   serie: string;
   tiposIgi: number[];
   preciosConIgi: boolean;
+  reglaRedondeo: ReglaRedondeoTicket;
+  mostrarDesgloseIgi: boolean;
   anchoPapelDefecto: AnchoPapelTicket;
   anchoImprimible80: number;
   anchoImprimible58: number;
@@ -318,7 +329,9 @@ export const CONFIG_TICKET_DEFECTO: ConfigTicket = {
   pdv: 'PUESTO 1 - FOTO CINE COLOR',
   serie: 'ENV',
   tiposIgi: [0, 1, 2.5, 4.5, 9.5],
-  preciosConIgi: true,
+  preciosConIgi: false,
+  reglaRedondeo: '0.10',
+  mostrarDesgloseIgi: true,
   anchoPapelDefecto: 80,
   anchoImprimible80: 72,
   anchoImprimible58: 52.5,
@@ -345,7 +358,7 @@ export interface LineaTicketEnvio {
 }
 
 export interface DesgloseIgiTicket {
-  tipo: number;
+  tipoIgi: number;
   baseCent: number;
   cuotaCent: number;
 }
@@ -368,6 +381,12 @@ export interface TicketEnvio {
   lineas: LineaTicketEnvio[];
   formaPago: string;
   anchoPapel: AnchoPapelTicket;
+  preciosConIgi: boolean;
+  reglaRedondeo: ReglaRedondeoTicket;
+  baseTotalCent: number;
+  igiTotalCent: number;
+  totalAntesRedondeoCent: number;
+  redondeoCent: number;
   totalCent: number;
   desgloseIgi: DesgloseIgiTicket[];
   atendidoPor: string;
@@ -381,6 +400,7 @@ export interface SolicitudTicketEnvio {
   lineas: LineaTicketEnvio[];
   formaPago: string;
   anchoPapel: AnchoPapelTicket;
+  preciosConIgi: boolean;
 }
 
 export interface ToastMensaje {

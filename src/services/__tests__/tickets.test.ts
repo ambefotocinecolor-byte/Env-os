@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  aplicarReglaRedondeoCentimos,
   calcularDesgloseYTotalTicket,
   calcularImporteLineaCentimos,
   clavePeriodoTicket,
@@ -9,6 +10,7 @@ import {
   formatearFechaHoraAndorra,
   formatearImporteTicket,
   formatearNumeroTicket,
+  formatearRedondeoTicket,
 } from '../tickets';
 
 test('calcula líneas con descuento y redondeo exacto en céntimos enteros', () => {
@@ -36,7 +38,110 @@ test('calcula líneas con descuento y redondeo exacto en céntimos enteros', () 
   assert.equal(linea.totalBultosPedido, 2);
 });
 
-test('desglose IGI con precios IGI incluido garantiza base + cuota === total', () => {
+test('ejemplo oficial 1: 400,00 + 380,00 sin IGI al 4,5 % con redondeo a 0,10 € -> 815,10 €', () => {
+  const l1 = crearLineaTicketDesdeEntrada({
+    descripcion: 'Cámara Pro',
+    unidades: 1,
+    precioUnitarioEuros: 400,
+    descuento: 0,
+    tipoIgi: 4.5,
+    manual: false,
+  });
+  const l2 = crearLineaTicketDesdeEntrada({
+    descripcion: 'Objetivo 35mm',
+    unidades: 1,
+    precioUnitarioEuros: 380,
+    descuento: 0,
+    tipoIgi: 4.5,
+    manual: false,
+  });
+
+  const res = calcularDesgloseYTotalTicket([l1, l2]);
+  assert.equal(res.preciosConIgi, false);
+  assert.equal(res.reglaRedondeo, '0.10');
+  assert.equal(res.baseTotalCent, 78000);
+  assert.equal(res.igiTotalCent, 3510);
+  assert.equal(res.totalAntesRedondeoCent, 81510);
+  assert.equal(res.redondeoCent, 0);
+  assert.equal(res.totalCent, 81510);
+  assert.equal(res.desgloseIgi.length, 1);
+  assert.equal(res.desgloseIgi[0].tipoIgi, 4.5);
+  assert.equal(res.desgloseIgi[0].baseCent, 78000);
+  assert.equal(res.desgloseIgi[0].cuotaCent, 3510);
+});
+
+test('ejemplo oficial 2: 400,00 + 378,50 sin IGI al 4,5 % con redondeo a 0,10 € -> 813,50 € (-0,03)', () => {
+  const l1 = crearLineaTicketDesdeEntrada({
+    descripcion: 'Artículo A',
+    unidades: 1,
+    precioUnitarioEuros: 400,
+    descuento: 0,
+    tipoIgi: 4.5,
+    manual: false,
+  });
+  const l2 = crearLineaTicketDesdeEntrada({
+    descripcion: 'Artículo B',
+    unidades: 1,
+    precioUnitarioEuros: 378.5,
+    descuento: 0,
+    tipoIgi: 4.5,
+    manual: false,
+  });
+
+  const res = calcularDesgloseYTotalTicket([l1, l2], false, '0.10');
+  assert.equal(res.baseTotalCent, 77850);
+  assert.equal(res.igiTotalCent, 3503);
+  assert.equal(res.totalAntesRedondeoCent, 81353);
+  assert.equal(res.redondeoCent, -3);
+  assert.equal(res.totalCent, 81350);
+  assert.equal(formatearRedondeoTicket(res.redondeoCent), '-0,03');
+  assert.equal(res.desgloseIgi[0].cuotaCent, 3503);
+});
+
+test('ejemplo oficial 3: 400,00 + 379,00 sin IGI al 4,5 % con redondeo a 0,10 € -> 814,10 € (+0,04)', () => {
+  const l1 = crearLineaTicketDesdeEntrada({
+    descripcion: 'Artículo A',
+    unidades: 1,
+    precioUnitarioEuros: 400,
+    descuento: 0,
+    tipoIgi: 4.5,
+    manual: false,
+  });
+  const l2 = crearLineaTicketDesdeEntrada({
+    descripcion: 'Artículo B',
+    unidades: 1,
+    precioUnitarioEuros: 379,
+    descuento: 0,
+    tipoIgi: 4.5,
+    manual: false,
+  });
+
+  const res = calcularDesgloseYTotalTicket([l1, l2], false, '0.10');
+  assert.equal(res.baseTotalCent, 77900);
+  assert.equal(res.igiTotalCent, 3506);
+  assert.equal(res.totalAntesRedondeoCent, 81406);
+  assert.equal(res.redondeoCent, 4);
+  assert.equal(res.totalCent, 81410);
+  assert.equal(formatearRedondeoTicket(res.redondeoCent), '+0,04');
+  assert.equal(res.desgloseIgi[0].cuotaCent, 3506);
+});
+
+test('reglas de redondeo 0.05, 0.10 (límite .04/.05), 1.00 y ninguno en céntimos enteros', () => {
+  assert.equal(aplicarReglaRedondeoCentimos(1004, '0.10'), 1000);
+  assert.equal(aplicarReglaRedondeoCentimos(1005, '0.10'), 1010);
+
+  assert.equal(aplicarReglaRedondeoCentimos(1002, '0.05'), 1000);
+  assert.equal(aplicarReglaRedondeoCentimos(1003, '0.05'), 1005);
+  assert.equal(aplicarReglaRedondeoCentimos(1007, '0.05'), 1005);
+  assert.equal(aplicarReglaRedondeoCentimos(1008, '0.05'), 1010);
+
+  assert.equal(aplicarReglaRedondeoCentimos(1049, '1.00'), 1000);
+  assert.equal(aplicarReglaRedondeoCentimos(1050, '1.00'), 1100);
+
+  assert.equal(aplicarReglaRedondeoCentimos(1037, 'ninguno'), 1037);
+});
+
+test('desglose IGI con precios Con IGI incluido garantiza base + cuota === totalAntesRedondeoCent', () => {
   const linea1 = crearLineaTicketDesdeEntrada({
     descripcion: 'Cámara Mirrorless',
     pedidoId: 14001,
@@ -49,18 +154,21 @@ test('desglose IGI con precios IGI incluido garantiza base + cuota === total', (
     manual: false,
   });
 
-  const res = calcularDesgloseYTotalTicket([linea1], true);
+  const res = calcularDesgloseYTotalTicket([linea1], true, 'ninguno');
+  assert.equal(res.preciosConIgi, true);
+  assert.equal(res.totalAntesRedondeoCent, 64500);
   assert.equal(res.totalCent, 64500);
+  assert.equal(res.redondeoCent, 0);
   assert.equal(res.desgloseIgi.length, 1);
-  assert.equal(res.desgloseIgi[0].tipo, 4.5);
+  assert.equal(res.desgloseIgi[0].tipoIgi, 4.5);
   // 64500 / 1.045 = 61722.488... -> base = 61722, cuota = 2778
   assert.equal(res.desgloseIgi[0].baseCent, 61722);
   assert.equal(res.desgloseIgi[0].cuotaCent, 2778);
   assert.equal(
     res.desgloseIgi[0].baseCent + res.desgloseIgi[0].cuotaCent,
-    res.totalCent
+    res.totalAntesRedondeoCent
   );
-  assert.equal(res.totalBaseCent + res.totalCuotaCent, res.totalCent);
+  assert.equal(res.baseTotalCent + res.igiTotalCent, res.totalAntesRedondeoCent);
 });
 
 test('múltiples tipos de IGI y líneas manuales mantienen exactitud sin discrepancia de céntimos', () => {
@@ -105,12 +213,13 @@ test('múltiples tipos de IGI y líneas manuales mantienen exactitud sin discrep
     }),
   ];
 
-  const resConIgi = calcularDesgloseYTotalTicket(lineas, true);
+  const resConIgi = calcularDesgloseYTotalTicket(lineas, true, '0.10');
   assert.equal(
-    resConIgi.desgloseIgi.map((g) => g.tipo).join(','),
+    resConIgi.desgloseIgi.map((g) => g.tipoIgi).join(','),
     '0,1,4.5,9.5'
   );
-  assert.equal(resConIgi.totalBaseCent + resConIgi.totalCuotaCent, resConIgi.totalCent);
+  assert.equal(resConIgi.baseTotalCent + resConIgi.igiTotalCent, resConIgi.totalAntesRedondeoCent);
+  assert.equal(resConIgi.totalAntesRedondeoCent + resConIgi.redondeoCent, resConIgi.totalCent);
 
   for (const g of resConIgi.desgloseIgi) {
     assert.ok(g.baseCent >= 0);
@@ -118,15 +227,17 @@ test('múltiples tipos de IGI y líneas manuales mantienen exactitud sin discrep
   }
 
   // Modo precios sin IGI
-  const resSinIgi = calcularDesgloseYTotalTicket(lineas, false);
-  assert.equal(resSinIgi.totalBaseCent + resSinIgi.totalCuotaCent, resSinIgi.totalCent);
-  assert.ok(resSinIgi.totalCent > resSinIgi.totalBaseCent);
+  const resSinIgi = calcularDesgloseYTotalTicket(lineas, false, '0.10');
+  assert.equal(resSinIgi.baseTotalCent + resSinIgi.igiTotalCent, resSinIgi.totalAntesRedondeoCent);
+  assert.equal(resSinIgi.totalAntesRedondeoCent + resSinIgi.redondeoCent, resSinIgi.totalCent);
+  assert.ok(resSinIgi.totalCent > resSinIgi.baseTotalCent);
 });
 
 test('formato de importes en español sin separador de miles y numeración de tickets', () => {
   assert.equal(formatearImporteTicket(64500), '645,00');
   assert.equal(formatearImporteTicket(123456), '1234,56');
   assert.equal(formatearImporteTicket(5), '0,05');
+  assert.equal(formatearImporteTicket(-3), '-0,03');
   assert.equal(clavePeriodoTicket(2026, 'env'), '2026-ENV');
   assert.equal(formatearNumeroTicket(2026, 'ENV', 17), '2026-ENV-17');
 });

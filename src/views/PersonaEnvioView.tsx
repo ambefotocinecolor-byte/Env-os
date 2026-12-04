@@ -222,6 +222,18 @@ export const PersonaEnvioView: React.FC = () => {
         }.`,
       });
     } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err || '');
+      const codigo =
+        typeof err === 'object' && err !== null && 'code' in err
+          ? String((err as { code: unknown }).code)
+          : '';
+      if (codigo === 'permission-denied' || msg.includes('Missing or insufficient permissions') || msg.includes('permisos')) {
+        try {
+          handleFirestoreError(err, OperationType.UPDATE, `entregasNacex/${confirmacionItem.id}`);
+        } catch {
+          // Registrado con contexto Auth/Firestore; mostrar toast legible al usuario
+        }
+      }
       agregarToast({
         tipo: 'error',
         titulo: 'No se pudo confirmar la entrega a Nacex',
