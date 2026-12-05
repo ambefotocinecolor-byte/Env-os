@@ -2,6 +2,19 @@ import { deleteApp, initializeApp } from 'firebase/app';
 import { createUserWithEmailAndPassword, getAuth, signOut } from 'firebase/auth';
 import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
+import {
+  OperationType,
+  esErrorPermisosFirestore,
+  extraerCodigoErrorFirestore,
+  formatearMensajeErrorFirestore,
+} from './utils/firestoreErrors';
+
+export {
+  OperationType,
+  esErrorPermisosFirestore,
+  extraerCodigoErrorFirestore,
+  formatearMensajeErrorFirestore,
+};
 
 // Inicialización de Firebase con el ID de base de datos provisionado
 const app = initializeApp(firebaseConfig);
@@ -20,18 +33,12 @@ async function testConnection(): Promise<void> {
     }
   }
 }
-void testConnection();
-
-export enum OperationType {
-  CREATE = 'create',
-  UPDATE = 'update',
-  DELETE = 'delete',
-  LIST = 'list',
-  GET = 'get',
-  WRITE = 'write',
+if (typeof window !== 'undefined') {
+  void testConnection();
 }
 
 export interface FirestoreErrorInfo {
+  userMessage: string;
   error: string;
   operationType: OperationType;
   path: string | null;
@@ -49,6 +56,27 @@ export interface FirestoreErrorInfo {
 }
 
 /**
+ * Registra en consola el error completo y devuelve el mensaje seguro para la interfaz.
+ */
+export function registrarYFormatearErrorFirestore(
+  error: unknown,
+  operationType: OperationType,
+  path: string | null,
+  detalleOperaciones?: Array<{ op: OperationType; path: string }>
+): string {
+  const userMessage = formatearMensajeErrorFirestore(operationType, path, error);
+  console.error('Error en operación Firestore:', userMessage, {
+    operationType,
+    path,
+    detalleOperaciones,
+    code: extraerCodigoErrorFirestore(error) || null,
+    uid: auth.currentUser?.uid || null,
+    rawError: error,
+  });
+  return userMessage;
+}
+
+/**
  * Registra y lanza un error estructurado con contexto de autenticación y ruta Firestore.
  */
 export function handleFirestoreError(
@@ -56,8 +84,12 @@ export function handleFirestoreError(
   operationType: OperationType,
   path: string | null
 ): never {
+  const userMessage = formatearMensajeErrorFirestore(operationType, path, error);
+  const codigo = extraerCodigoErrorFirestore(error);
+  const rawMessage = error instanceof Error ? error.message : String(error);
   const errInfo: FirestoreErrorInfo = {
-    error: error instanceof Error ? error.message : String(error),
+    userMessage,
+    error: codigo ? `${codigo}: ${rawMessage}` : rawMessage,
     authInfo: {
       userId: auth.currentUser?.uid,
       email: auth.currentUser?.email,
@@ -73,7 +105,7 @@ export function handleFirestoreError(
     operationType,
     path,
   };
-  console.error('Firestore Error: ', JSON.stringify(errInfo));
+  console.error('Firestore Error:', userMessage, { errInfo, rawError: error });
   throw new Error(JSON.stringify(errInfo));
 }
 

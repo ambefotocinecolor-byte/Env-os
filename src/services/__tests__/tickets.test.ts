@@ -1,17 +1,29 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import test from 'node:test';
 import {
+  CAMPOS_CANONICOS_TICKET_ENVIO,
   aplicarReglaRedondeoCentimos,
   calcularDesgloseYTotalTicket,
   calcularImporteLineaCentimos,
   clavePeriodoTicket,
+  construirActualizacionTicketEnvio,
+  construirPayloadTicketEnvio,
   crearLineaTicketDesdeEntrada,
   eurosACentimos,
   formatearFechaHoraAndorra,
   formatearImporteTicket,
   formatearNumeroTicket,
   formatearRedondeoTicket,
+  ticketRequiereMigracionEsquema,
 } from '../tickets';
+import {
+  OperationType,
+  esErrorPermisosFirestore,
+  formatearErrorLoteFirestore,
+  formatearMensajeErrorFirestore,
+} from '../../utils/firestoreErrors';
 
 test('calcula líneas con descuento y redondeo exacto en céntimos enteros', () => {
   // 2 unidades * 19,95 € con 15% de descuento = 33,915 -> 3392 céntimos
@@ -254,4 +266,158 @@ test('formatea fecha DD-MM-AAAA y hora HH:MM:SS en zona horaria Europe/Andorra',
   assert.equal(verano.fecha, '21-07-2026');
   assert.equal(verano.hora, '00:30:45');
   assert.equal(verano.anio, 2026);
+});
+
+test('payload canónico de ticket cumple exactamente las claves de firestore.rules sin null/undefined', () => {
+  const lineaManual = crearLineaTicketDesdeEntrada({
+    descripcion: 'Portes especiales',
+    pedidoId: Number.NaN,
+    unidades: 1,
+    precioUnitarioEuros: 15,
+    descuento: 0,
+    tipoIgi: 4.5,
+    manual: true,
+  });
+  assert.equal('pedidoId' in lineaManual, false);
+  assert.equal('numeroBultoPedido' in lineaManual, false);
+  assert.equal('totalBultosPedido' in lineaManual, false);
+
+  const calc = calcularDesgloseYTotalTicket([lineaManual], false, '0.10');
+  const docNuevo = construirPayloadTicketEnvio({
+    envioId: 123,
+    envioReferencia: '   ',
+    numero: '2026-ENV-1',
+    serie: 'env',
+    anio: 2026,
+    correlativo: 1,
+    fecha: { seconds: 1700000000 },
+    calc,
+    formaPago: 'Tarjeta',
+    anchoPapel: 80,
+    atendidoPor: '   ',
+    creadoPor: 'uid-op-1',
+    creadoEn: 'SERVER_TS',
+    actualizadoEn: 'SERVER_TS',
+  });
+
+  assert.deepEqual(
+    Object.keys(docNuevo).sort(),
+    [...CAMPOS_CANONICOS_TICKET_ENVIO].sort()
+  );
+  assert.equal(docNuevo.envioReferencia, 'ENV-123');
+  assert.equal(docNuevo.atendidoPor, 'Usuario');
+  assert.equal(docNuevo.serie, 'ENV');
+  assert.equal(docNuevo.totalCent, docNuevo.totalAntesRedondeoCent + docNuevo.redondeoCent);
+  assert.equal(ticketRequiereMigracionEsquema(docNuevo), false);
+
+  const docUpd = construirActualizacionTicketEnvio({
+    calc,
+    formaPago: 'Efectivo',
+    anchoPapel: 58,
+    actualizadoEn: 'SERVER_TS',
+  });
+  assert.deepEqual(
+    Object.keys(docUpd).sort(),
+    [
+      'actualizadoEn',
+      'anchoPapel',
+      'baseTotalCent',
+      'desgloseIgi',
+      'formaPago',
+      'igiTotalCent',
+      'lineas',
+      'preciosConIgi',
+      'redondeoCent',
+      'reglaRedondeo',
+      'totalAntesRedondeoCent',
+      'totalCent',
+    ].sort()
+  );
+});
+
+test('detecta tickets antiguos que requieren migración de esquema antes de actualizar', () => {
+  assert.equal(
+    ticketRequiereMigracionEsquema({
+      envioId: 12,
+      numero: '2026-ENV-1',
+      totalCent: 1000,
+    }),
+    true
+  );
+  assert.equal(
+    ticketRequiereMigracionEsquema({
+      ...Object.fromEntries(CAMPOS_CANONICOS_TICKET_ENVIO.map((k) => [k, 1])),
+      subtotalCentLegacy: 999,
+    }),
+    true
+  );
+});
+
+test('formatearMensajeErrorFirestore muestra ruta y operación exacta sin PII ni importes', () => {
+  const errPerm = { code: 'permission-denied', message: 'Missing or insufficient permissions.' };
+  assert.equal(esErrorPermisosFirestore(errPerm), true);
+  assert.equal(
+    formatearMensajeErrorFirestore(OperationType.CREATE, 'ticketsEnvio/123'),
+    'No se pudo escribir ticketsEnvio/123 (create)'
+  );
+  assert.equal(
+    formatearMensajeErrorFirestore(OperationType.CREATE, 'ticketsEnvio/123', errPerm),
+    'No se pudo escribir ticketsEnvio/123 (create) [permission-denied]'
+  );
+  assert.equal(
+    formatearMensajeErrorFirestore(OperationType.CREATE, 'contadoresTickets/2026-ENV', errPerm),
+    'No se pudo escribir contadoresTickets/2026-ENV (create) [permission-denied]'
+  );
+  assert.equal(
+    formatearMensajeErrorFirestore(OperationType.GET, 'config/ticket', errPerm),
+    'No se pudo leer config/ticket (get) [permission-denied]'
+  );
+});
+
+test('formatearErrorLoteFirestore lista todas las operaciones sin culpar solo a la última', () => {
+  const errPerm = { code: 'permission-denied', message: 'Missing or insufficient permissions.' };
+  const msg = formatearErrorLoteFirestore({
+    contexto: 'el guardado del envío #55',
+    error: errPerm,
+    operaciones: [
+      { op: OperationType.UPDATE, path: 'config/contadorEnvios' },
+      { op: OperationType.CREATE, path: 'envios/55' },
+      { op: OperationType.CREATE, path: 'contadoresTickets/2026-ENV' },
+      { op: OperationType.CREATE, path: 'ticketsEnvio/55' },
+      { op: OperationType.UPDATE, path: 'pedidos/14078' },
+      { op: OperationType.CREATE, path: 'entregasNacex/55__vero__14078' },
+    ],
+  });
+
+  assert.ok(
+    msg.startsWith('Falló el guardado del envío #55 [permission-denied]. Firestore rechazó una de estas escrituras:')
+  );
+  assert.ok(msg.includes('- update config/contadorEnvios'));
+  assert.ok(msg.includes('- create envios/55'));
+  assert.ok(msg.includes('- create contadoresTickets/2026-ENV'));
+  assert.ok(msg.includes('- create ticketsEnvio/55'));
+  assert.ok(msg.includes('- update pedidos/14078'));
+  assert.ok(msg.includes('- create entregasNacex/55__vero__14078'));
+  assert.equal(msg.includes('No se pudo escribir entregasNacex'), false);
+});
+
+test('firestore.rules y UsuariosView unifican contadoresTickets y mantienen seguridad estricta', () => {
+  const raiz = process.cwd();
+  const rules = fs.readFileSync(path.join(raiz, 'firestore.rules'), 'utf8');
+  const usuariosView = fs.readFileSync(path.join(raiz, 'src/views/UsuariosView.tsx'), 'utf8');
+
+  assert.equal(rules.includes('config/contadorTickets'), false);
+  assert.equal(rules.includes('etiquetasSendcloud'), false);
+  assert.equal(rules.includes('allow write: if true'), false);
+  assert.ok(rules.includes('match /contadoresTickets/{periodoId}'));
+  assert.ok(rules.includes('incoming().ultimoCorrelativo == 1'));
+  assert.ok(rules.includes('incoming().ultimoCorrelativo == existing().ultimoCorrelativo + 1'));
+
+  const inicio = usuariosView.indexOf('const FIRESTORE_RULES_TEXTO = `');
+  const fin = usuariosView.indexOf('`;\n\nfunction etiquetaRol', inicio);
+  assert.ok(inicio >= 0 && fin > inicio);
+  const textoEnVista = usuariosView
+    .slice(inicio + 'const FIRESTORE_RULES_TEXTO = `'.length, fin)
+    .replace(/\\\\/g, '\\');
+  assert.equal(textoEnVista.trim(), rules.trim());
 });

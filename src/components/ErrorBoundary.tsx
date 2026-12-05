@@ -3,6 +3,7 @@ import { AlertTriangle, RotateCcw } from 'lucide-react';
 
 interface ErrorBoundaryState {
   hasError: boolean;
+  userMessage: string;
   errorMessage: string;
   esErrorPermisos: boolean;
 }
@@ -15,24 +16,39 @@ export class ErrorBoundary extends React.Component<
     super(props);
     this.state = {
       hasError: false,
+      userMessage: '',
       errorMessage: '',
       esErrorPermisos: false,
     };
   }
 
   static getDerivedStateFromError(error: Error): ErrorBoundaryState {
+    let userMessage = '';
     let mensaje = error.message || 'Ha ocurrido un error inesperado.';
     let esErrorPermisos = false;
 
     try {
       const parsed = JSON.parse(error.message);
-      if (parsed && typeof parsed.error === 'string') {
-        mensaje = parsed.error;
-        if (
-          parsed.error.toLowerCase().includes('permission') ||
-          parsed.error.toLowerCase().includes('insufficient')
-        ) {
-          esErrorPermisos = true;
+      if (parsed && typeof parsed === 'object') {
+        if (typeof parsed.userMessage === 'string' && parsed.userMessage.trim()) {
+          userMessage = parsed.userMessage.trim();
+        } else if (typeof parsed.path === 'string' && typeof parsed.operationType === 'string') {
+          const verbo =
+            parsed.operationType === 'get' || parsed.operationType === 'list'
+              ? 'leer'
+              : parsed.operationType === 'delete'
+                ? 'eliminar'
+                : 'escribir';
+          userMessage = `No se pudo ${verbo} ${parsed.path} (${parsed.operationType})`;
+        }
+        if (typeof parsed.error === 'string') {
+          mensaje = parsed.error;
+          if (
+            parsed.error.toLowerCase().includes('permission') ||
+            parsed.error.toLowerCase().includes('insufficient')
+          ) {
+            esErrorPermisos = true;
+          }
         }
       }
     } catch {
@@ -46,6 +62,7 @@ export class ErrorBoundary extends React.Component<
 
     return {
       hasError: true,
+      userMessage,
       errorMessage: mensaje,
       esErrorPermisos,
     };
@@ -78,7 +95,13 @@ export class ErrorBoundary extends React.Component<
               </div>
             </div>
 
-            <div className="mt-4 rounded-lg border border-slate-200 bg-slate-50 p-3 font-mono text-[11px] break-words text-slate-700 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-300">
+            {this.state.userMessage && (
+              <div className="mt-4 rounded-lg border border-red-200 bg-red-50/70 px-3 py-2 text-xs font-semibold text-red-800 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-300">
+                {this.state.userMessage}
+              </div>
+            )}
+
+            <div className="mt-3 rounded-lg border border-slate-200 bg-slate-50 p-3 font-mono text-[11px] break-words text-slate-700 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-300">
               {this.state.errorMessage}
             </div>
 

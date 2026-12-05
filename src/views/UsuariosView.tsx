@@ -36,6 +36,7 @@ import {
   usuarioAEmailFicticio,
 } from '../firebase';
 import { normalizarNombrePersona } from '../services/sincronizacion';
+import { PanelDiagnosticoPermisos } from '../components/PanelDiagnosticoPermisos';
 import { RolUsuario, UserProfile } from '../types/pedido';
 
 const FIRESTORE_RULES_TEXTO = `rules_version = '2';
@@ -61,23 +62,23 @@ service cloud.firestore {
     }
 
     function isValidId(id) {
-      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\\\-]+$');
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_-]+$');
     }
 
     function isOwner(userId) {
       return isSignedIn() && request.auth.uid == userId;
     }
 
-    function userDocExists() {
-      return isSignedIn() && exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    function currentUserDoc() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid));
     }
 
     function currentUserData() {
-      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+      return currentUserDoc().data;
     }
 
     function isActiveUser() {
-      return userDocExists() && currentUserData().activo == true;
+      return isSignedIn() && currentUserDoc() != null && currentUserData().activo == true;
     }
 
     function isAdmin() {
@@ -94,6 +95,11 @@ service cloud.firestore {
 
     function isPersonaEnvio() {
       return isActiveUser() && currentUserData().rol == 'persona_envio';
+    }
+
+    function envioNoEntregado(envioId) {
+      return get(/databases/$(database)/documents/envios/$(envioId)) != null
+        && get(/databases/$(database)/documents/envios/$(envioId)).data.estado != 'Entregado';
     }
 
     function normalizePersonaRule(s) {
@@ -355,7 +361,7 @@ service cloud.firestore {
           'envioId', 'envioReferencia', 'personaEnvio', 'personaClave',
           'pedidoId', 'pedidoReferencia', 'bultos', 'estado', 'modificadoTrasEntrega',
           'entregadoANacexEn', 'entregadoANacexPor', 'entregadoANacexUid',
-          'registradoPor', 'creadoEn', 'actualizadoEn'
+          'registradoPor', 'envioEliminado', 'creadoEn', 'actualizadoEn'
         ])
         && data.envioId is int && data.envioId > 0
         && data.envioReferencia is string && data.envioReferencia.size() >= 1 && data.envioReferencia.size() <= 32
@@ -371,6 +377,7 @@ service cloud.firestore {
         && (!('entregadoANacexPor' in data) || (data.entregadoANacexPor is string && data.entregadoANacexPor.size() <= 120))
         && (!('entregadoANacexUid' in data) || (data.entregadoANacexUid is string && data.entregadoANacexUid.size() <= 128))
         && (!('registradoPor' in data) || (data.registradoPor is string && data.registradoPor.size() <= 120))
+        && (!('envioEliminado' in data) || data.envioEliminado is bool)
         && data.creadoEn is timestamp
         && data.actualizadoEn is timestamp;
     }
@@ -402,7 +409,7 @@ service cloud.firestore {
         && data.empresaPais is string && data.empresaPais.size() <= 80
         && data.empresaTelefono is string && data.empresaTelefono.size() <= 40
         && data.pdv is string && data.pdv.size() <= 120
-        && data.serie is string && data.serie.size() >= 1 && data.serie.size() <= 16 && data.serie.matches('^[A-Z0-9_\\\\-]+$')
+        && data.serie is string && data.serie.size() >= 1 && data.serie.size() <= 16 && data.serie.matches('^[A-Z0-9_-]+$')
         && data.tiposIgi is list && data.tiposIgi.size() >= 1 && data.tiposIgi.size() <= 10
         && data.tiposIgi[0] is number && data.tiposIgi[0] >= 0 && data.tiposIgi[0] <= 100
         && data.preciosConIgi is bool
@@ -481,13 +488,13 @@ service cloud.firestore {
         && data.envioId is int && data.envioId > 0
         && data.envioReferencia is string && data.envioReferencia.size() >= 1 && data.envioReferencia.size() <= 32
         && data.numero is string && data.numero.size() >= 1 && data.numero.size() <= 40
-        && data.serie is string && data.serie.size() >= 1 && data.serie.size() <= 16 && data.serie.matches('^[A-Z0-9_\\\\-]+$')
+        && data.serie is string && data.serie.size() >= 1 && data.serie.size() <= 16 && data.serie.matches('^[A-Z0-9_-]+$')
         && data.anio is int && data.anio >= 2000 && data.anio <= 2999
         && data.correlativo is int && data.correlativo >= 1
         && data.fecha is timestamp
         && data.lineas is list && data.lineas.size() >= 1 && data.lineas.size() <= 40
         && isValidLineaTicket(data.lineas[0])
-        && isValidLineaTicket(data.lineas[data.lineas.size() - 1])
+        && (data.lineas.size() == 1 ? true : isValidLineaTicket(data.lineas[data.lineas.size() - 1]))
         && data.formaPago is string && data.formaPago.size() <= 60
         && data.anchoPapel is int && data.anchoPapel in [80, 58]
         && data.preciosConIgi is bool
@@ -498,18 +505,45 @@ service cloud.firestore {
         && data.redondeoCent is int && data.redondeoCent >= -99 && data.redondeoCent <= 99
         && data.totalCent is int && data.totalCent >= 0
         && data.totalCent == data.totalAntesRedondeoCent + data.redondeoCent
-        && data.desgloseIgi is list && data.desgloseIgi.size() >= 1 && data.desgloseIgi.size() <= 6
+        && data.desgloseIgi is list && data.desgloseIgi.size() >= 1 && data.desgloseIgi.size() <= 10
         && isValidDesgloseIgiTicket(data.desgloseIgi[0])
-        && isValidDesgloseIgiTicket(data.desgloseIgi[data.desgloseIgi.size() - 1])
+        && (data.desgloseIgi.size() == 1 ? true : isValidDesgloseIgiTicket(data.desgloseIgi[data.desgloseIgi.size() - 1]))
         && data.atendidoPor is string && data.atendidoPor.size() >= 1 && data.atendidoPor.size() <= 120
         && data.creadoPor is string && data.creadoPor.size() >= 1 && data.creadoPor.size() <= 128
         && data.creadoEn is timestamp
         && data.actualizadoEn is timestamp
         && data.impresiones is list && data.impresiones.size() <= 50
-        && (data.impresiones.size() == 0 || (
+        && (data.impresiones.size() == 0 ? true : (
           isValidImpresionTicket(data.impresiones[0]) &&
-          isValidImpresionTicket(data.impresiones[data.impresiones.size() - 1])
+          (data.impresiones.size() == 1 ? true : isValidImpresionTicket(data.impresiones[data.impresiones.size() - 1]))
         ));
+    }
+
+    // --- Validación de RegistroEliminacionEnvios (auditoría inmutable) ---
+    function isValidRegistroEliminacionEnvios(data) {
+      return data.keys().hasAll([
+          'fecha', 'usuario', 'uid', 'cantidadEliminada',
+          'envioIds', 'incluyeEntregados', 'copiaDescargada',
+          'omitidos', 'fallidos'
+        ])
+        && data.keys().hasOnly([
+          'fecha', 'usuario', 'uid', 'cantidadEliminada',
+          'envioIds', 'incluyeEntregados', 'copiaDescargada',
+          'omitidos', 'fallidos'
+        ])
+        && data.fecha is timestamp
+        && data.usuario is string && data.usuario.size() >= 1 && data.usuario.size() <= 120
+        && data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128
+        && data.cantidadEliminada is int && data.cantidadEliminada >= 0
+        && data.envioIds is list && data.envioIds.size() <= 1000
+        && (data.envioIds.size() == 0 ? true : (
+          data.envioIds[0] is int && data.envioIds[0] > 0
+          && (data.envioIds.size() == 1 ? true : (data.envioIds[data.envioIds.size() - 1] is int && data.envioIds[data.envioIds.size() - 1] > 0))
+        ))
+        && data.incluyeEntregados is bool
+        && data.copiaDescargada is bool
+        && data.omitidos is int && data.omitidos >= 0
+        && data.fallidos is int && data.fallidos >= 0;
     }
 
     // --- Documento centinela único de inicialización (sin PII) ---
@@ -545,7 +579,12 @@ service cloud.firestore {
         && incoming().keys().hasAll(['ultimoId', 'actualizadoEn'])
         && incoming().keys().hasOnly(['ultimoId', 'actualizadoEn'])
         && incoming().ultimoId is int
-        && incoming().ultimoId > existing().ultimoId
+        && incoming().ultimoId >= 1
+        && (
+          !('ultimoId' in existing())
+          || !(existing().ultimoId is number)
+          || incoming().ultimoId > existing().ultimoId
+        )
         && incoming().actualizadoEn == request.time;
       allow delete: if false;
     }
@@ -561,47 +600,53 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // --- Contador correlativo anual/por serie de tickets ---
-    match /config/contadorTickets {
-      allow get: if isSignedIn() && hasOperadorOrAdminRole();
+    // --- Documento aislado solo para diagnóstico de permisos por administrador ---
+    match /config/__diag_contadorEnvios {
+      allow get: if isSignedIn() && isAdmin();
       allow list: if false;
       allow create: if isSignedIn()
-        && hasOperadorOrAdminRole()
-        && incoming().keys().hasAll(['ultimoPeriodo', 'actualizadoEn'])
-        && incoming().keys().size() == 3
-        && incoming().ultimoPeriodo is string
-        && incoming().ultimoPeriodo.matches('^20[0-9]{2}-[A-Z0-9_\\\\-]{1,16}$')
-        && incoming().ultimoPeriodo != 'ultimoPeriodo'
-        && incoming().ultimoPeriodo != 'actualizadoEn'
-        && incoming().ultimoPeriodo in incoming().keys()
-        && incoming()[incoming().ultimoPeriodo] is int
-        && incoming()[incoming().ultimoPeriodo] == 1
+        && isAdmin()
+        && incoming().keys().hasAll(['ultimoId', 'actualizadoEn'])
+        && incoming().keys().hasOnly(['ultimoId', 'actualizadoEn'])
+        && incoming().ultimoId is int && incoming().ultimoId >= 1
         && incoming().actualizadoEn == request.time;
       allow update: if isSignedIn()
-        && hasOperadorOrAdminRole()
-        && incoming().ultimoPeriodo is string
-        && incoming().ultimoPeriodo.matches('^20[0-9]{2}-[A-Z0-9_\\\\-]{1,16}$')
-        && incoming().ultimoPeriodo != 'ultimoPeriodo'
-        && incoming().ultimoPeriodo != 'actualizadoEn'
-        && incoming().ultimoPeriodo in incoming().diff(existing()).affectedKeys()
-        && 'actualizadoEn' in incoming().diff(existing()).affectedKeys()
-        && (
-          incoming().diff(existing()).affectedKeys().size() == 2 ||
-          (
-            incoming().diff(existing()).affectedKeys().size() == 3
-            && 'ultimoPeriodo' in incoming().diff(existing()).affectedKeys()
-          )
-        )
-        && incoming()[incoming().ultimoPeriodo] is int
-        && (
-          (incoming().ultimoPeriodo in existing()
-            && existing()[incoming().ultimoPeriodo] is int
-            && incoming()[incoming().ultimoPeriodo] == existing()[incoming().ultimoPeriodo] + 1) ||
-          (!(incoming().ultimoPeriodo in existing())
-            && incoming()[incoming().ultimoPeriodo] == 1)
-        )
+        && isAdmin()
+        && incoming().keys().hasAll(['ultimoId', 'actualizadoEn'])
+        && incoming().keys().hasOnly(['ultimoId', 'actualizadoEn'])
+        && incoming().ultimoId is int
+        && incoming().ultimoId > existing().ultimoId
         && incoming().actualizadoEn == request.time;
-      allow delete: if false;
+      allow delete: if isSignedIn() && isAdmin();
+    }
+
+    // --- Contadores correlativos por periodo (ej. 2026-ENV) con campos fijos ---
+    match /contadoresTickets/{periodoId} {
+      allow get: if isSignedIn() && isValidId(periodoId) && hasOperadorOrAdminRole();
+      allow list: if false;
+      allow create: if isSignedIn()
+        && isValidId(periodoId)
+        && periodoId.matches('^20[0-9]{2}-[A-Z0-9_-]{1,16}$')
+        && hasOperadorOrAdminRole()
+        && incoming().keys().hasAll(['ultimoCorrelativo', 'actualizadoEn'])
+        && incoming().keys().hasOnly(['ultimoCorrelativo', 'actualizadoEn'])
+        && incoming().ultimoCorrelativo is int
+        && incoming().ultimoCorrelativo == 1
+        && incoming().actualizadoEn == request.time;
+      allow update: if isSignedIn()
+        && isValidId(periodoId)
+        && periodoId.matches('^20[0-9]{2}-[A-Z0-9_-]{1,16}$')
+        && hasOperadorOrAdminRole()
+        && incoming().keys().hasAll(['ultimoCorrelativo', 'actualizadoEn'])
+        && incoming().keys().hasOnly(['ultimoCorrelativo', 'actualizadoEn'])
+        && incoming().ultimoCorrelativo is int
+        && existing().ultimoCorrelativo is int
+        && incoming().ultimoCorrelativo == existing().ultimoCorrelativo + 1
+        && incoming().actualizadoEn == request.time;
+      allow delete: if isSignedIn()
+        && isValidId(periodoId)
+        && isAdmin()
+        && periodoId.matches('^2099-DIAG_[A-Z0-9_-]{1,12}$');
     }
 
     // --- Colección users/{userId} ---
@@ -658,8 +703,10 @@ service cloud.firestore {
         && isValidId(pedidoId)
         && isValidPedido(incoming())
         && incoming().id == existing().id
-        && incoming().creadoPor == existing().creadoPor
-        && incoming().creadoEn == existing().creadoEn
+        && (!('creadoPor' in existing()) || !(existing().creadoPor is string) || existing().creadoPor.size() == 0 || incoming().creadoPor == existing().creadoPor)
+        && (('creadoPor' in existing() && existing().creadoPor is string && existing().creadoPor.size() > 0) || incoming().creadoPor == request.auth.uid)
+        && (!('creadoEn' in existing()) || !(existing().creadoEn is timestamp) || incoming().creadoEn == existing().creadoEn)
+        && (('creadoEn' in existing() && existing().creadoEn is timestamp) || incoming().creadoEn == request.time)
         && incoming().actualizadoEn == request.time
         && (
           isAdmin() ||
@@ -811,7 +858,16 @@ service cloud.firestore {
         && envioId.matches('^[1-9][0-9]{0,11}$')
         && hasOperadorOrAdminRole()
         && isValidTicketEnvio(incoming())
-        && incoming().envioId == int(envioId)
+        && /databases/$(database)/documents/ticketsEnvio/$(envioId) == /databases/$(database)/documents/ticketsEnvio/$(incoming().envioId)
+        && incoming().creadoPor == request.auth.uid
+        && incoming().creadoEn == request.time
+        && incoming().actualizadoEn == request.time;
+
+      allow create: if isSignedIn()
+        && isValidId(envioId)
+        && isAdmin()
+        && envioId.matches('^__diag_[a-zA-Z0-9_-]{1,64}$')
+        && isValidTicketEnvio(incoming())
         && incoming().creadoPor == request.auth.uid
         && incoming().creadoEn == request.time
         && incoming().actualizadoEn == request.time;
@@ -825,17 +881,17 @@ service cloud.firestore {
         && incoming().anio == existing().anio
         && incoming().correlativo == existing().correlativo
         && incoming().fecha == existing().fecha
-        && incoming().creadoPor == existing().creadoPor
-        && incoming().creadoEn == existing().creadoEn
         && incoming().actualizadoEn == request.time
         && (
           (
-            incoming().diff(existing()).affectedKeys().hasOnly(['impresiones', 'anchoPapel', 'actualizadoEn'])
+            (!('creadoPor' in existing()) || incoming().creadoPor == existing().creadoPor)
+            && (!('creadoEn' in existing()) || incoming().creadoEn == existing().creadoEn)
+            && incoming().diff(existing()).affectedKeys().hasOnly(['impresiones', 'anchoPapel', 'actualizadoEn'])
             && incoming().anchoPapel is int && incoming().anchoPapel in [80, 58]
             && incoming().impresiones is list
-            && incoming().impresiones.size() >= existing().impresiones.size()
+            && (!('impresiones' in existing()) || !(existing().impresiones is list) || incoming().impresiones.size() >= existing().impresiones.size())
             && incoming().impresiones.size() <= 50
-            && (incoming().impresiones.size() == 0 || isValidImpresionTicket(incoming().impresiones[incoming().impresiones.size() - 1]))
+            && (incoming().impresiones.size() == 0 ? true : isValidImpresionTicket(incoming().impresiones[incoming().impresiones.size() - 1]))
             && (
               !existing().keys().hasAll([
                 'preciosConIgi', 'reglaRedondeo',
@@ -845,7 +901,9 @@ service cloud.firestore {
             )
           ) ||
           (
-            isValidTicketEnvio(incoming())
+            'creadoPor' in existing() && incoming().creadoPor == existing().creadoPor
+            && 'creadoEn' in existing() && incoming().creadoEn == existing().creadoEn
+            && isValidTicketEnvio(incoming())
             && incoming().diff(existing()).affectedKeys().hasOnly([
               'lineas', 'formaPago', 'anchoPapel',
               'preciosConIgi', 'reglaRedondeo',
@@ -853,15 +911,63 @@ service cloud.firestore {
               'totalCent', 'desgloseIgi', 'actualizadoEn'
             ])
             && (
-              isAdmin() || (
-                exists(/databases/$(database)/documents/envios/$(envioId))
-                && get(/databases/$(database)/documents/envios/$(envioId)).data.estado != 'Entregado'
-              )
+              isAdmin() || envioNoEntregado(envioId)
+            )
+          ) ||
+          (
+            (
+              !existing().keys().hasAll([
+                'envioReferencia', 'preciosConIgi', 'reglaRedondeo',
+                'baseTotalCent', 'igiTotalCent', 'totalAntesRedondeoCent', 'redondeoCent',
+                'atendidoPor', 'creadoPor', 'creadoEn', 'impresiones'
+              ]) ||
+              !existing().keys().hasOnly([
+                'envioId', 'envioReferencia', 'numero', 'serie', 'anio', 'correlativo',
+                'fecha', 'lineas', 'formaPago', 'anchoPapel',
+                'preciosConIgi', 'reglaRedondeo',
+                'baseTotalCent', 'igiTotalCent', 'totalAntesRedondeoCent', 'redondeoCent',
+                'totalCent', 'desgloseIgi',
+                'atendidoPor', 'creadoPor', 'creadoEn', 'actualizadoEn', 'impresiones'
+              ])
+            )
+            && isValidTicketEnvio(incoming())
+            && (!('creadoPor' in existing()) || incoming().creadoPor == existing().creadoPor)
+            && ('creadoPor' in existing() || incoming().creadoPor == request.auth.uid)
+            && (!('creadoEn' in existing()) || incoming().creadoEn == existing().creadoEn)
+            && (!('impresiones' in existing()) || !(existing().impresiones is list) || incoming().impresiones == existing().impresiones)
+            && (!('atendidoPor' in existing()) || !(existing().atendidoPor is string) || existing().atendidoPor.size() == 0 || incoming().atendidoPor == existing().atendidoPor)
+            && incoming().diff(existing()).addedKeys().hasOnly([
+              'envioReferencia', 'lineas', 'formaPago', 'anchoPapel',
+              'preciosConIgi', 'reglaRedondeo',
+              'baseTotalCent', 'igiTotalCent', 'totalAntesRedondeoCent', 'redondeoCent',
+              'totalCent', 'desgloseIgi', 'atendidoPor', 'creadoPor', 'creadoEn', 'impresiones', 'actualizadoEn'
+            ])
+            && incoming().diff(existing()).changedKeys().hasOnly([
+              'envioReferencia', 'lineas', 'formaPago', 'anchoPapel',
+              'preciosConIgi', 'reglaRedondeo',
+              'baseTotalCent', 'igiTotalCent', 'totalAntesRedondeoCent', 'redondeoCent',
+              'totalCent', 'desgloseIgi', 'atendidoPor', 'creadoPor', 'creadoEn', 'impresiones', 'actualizadoEn'
+            ])
+            && (
+              isAdmin() || envioNoEntregado(envioId)
             )
           )
         );
 
       allow delete: if isSignedIn() && isValidId(envioId) && isAdmin();
+    }
+
+    // --- Colección registroEliminaciones/{registroId} (auditoría inmutable, solo admin) ---
+    match /registroEliminaciones/{registroId} {
+      allow get: if isSignedIn() && isValidId(registroId) && isAdmin();
+      allow list: if isSignedIn() && isAdmin();
+      allow create: if isSignedIn()
+        && isValidId(registroId)
+        && isAdmin()
+        && isValidRegistroEliminacionEnvios(incoming())
+        && incoming().uid == request.auth.uid
+        && incoming().fecha == request.time;
+      allow update, delete: if false;
     }
   }
 }`;
@@ -1238,6 +1344,9 @@ export const UsuariosView: React.FC = () => {
           <span>{reglasVisibles ? 'Ocultar reglas Firestore' : 'Ver reglas Firestore'}</span>
         </button>
       </div>
+
+      {/* Diagnóstico aislado de permisos (solo admin) */}
+      {esAdmin && <PanelDiagnosticoPermisos userProfile={userProfile} />}
 
       {/* Formulario de alta y listado */}
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">

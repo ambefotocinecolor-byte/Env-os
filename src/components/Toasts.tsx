@@ -45,7 +45,9 @@ export const Toasts: React.FC = () => {
             <div className="min-w-0 flex-1">
               <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">{t.titulo}</p>
               {t.descripcion && (
-                <p className="mt-0.5 text-xs text-slate-600 dark:text-slate-400">{t.descripcion}</p>
+                <p className="mt-0.5 whitespace-pre-line text-xs text-slate-600 dark:text-slate-400">
+                  {t.descripcion}
+                </p>
               )}
               {t.accionTexto && t.onAccion && (
                 <button

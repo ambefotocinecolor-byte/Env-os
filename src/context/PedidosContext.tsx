@@ -12,7 +12,19 @@ import {
   writeBatch,
 } from 'firebase/firestore';
 import { useAuth } from './AuthContext';
-import { OperationType, auth, db, handleFirestoreError } from '../firebase';
+import {
+  OperationType,
+  auth,
+  db,
+  esErrorPermisosFirestore,
+  extraerCodigoErrorFirestore,
+  handleFirestoreError,
+  registrarYFormatearErrorFirestore,
+} from '../firebase';
+import {
+  OperacionLoteFirestore,
+  formatearErrorLoteFirestore,
+} from '../utils/firestoreErrors';
 import {
   construirNotaEntregaIncompleta,
   marcarEnvioEntregado,
@@ -44,11 +56,21 @@ import {
 import {
   calcularDesgloseYTotalTicket,
   clavePeriodoTicket,
+  construirActualizacionTicketEnvio,
+  construirPayloadTicketEnvio,
   formatearFechaHoraAndorra,
   formatearNumeroTicket,
   sanitizarConfigTicket,
   serializarImpresionesTicket,
+  ticketRequiereMigracionEsquema,
 } from '../services/tickets';
+import {
+  ProgresoEliminacionEnvios,
+  ResultadoEliminacionMasivaEnvios,
+  ejecutarEliminacionMasivaEnvios,
+  verificarPermisoAdminEliminacion,
+} from '../services/eliminarEnvios';
+import { diagnosticarFalloPermisosCreacionEnvio } from '../services/diagnosticoPermisos';
 import {
   AnchoPapelTicket,
   AvisoCalidad,
@@ -67,6 +89,7 @@ import {
   LineaTicketEnvio,
   Pedido,
   ProductoTrasladado,
+  RegistroEliminacionEnvios,
   ResumenPedidoEnvio,
   SeleccionBultoItem,
   SolicitudTicketEnvio,
@@ -157,6 +180,15 @@ interface PedidosContextValue {
   quitarBultoDeEnvio: (envioId: number, numeroBulto: number) => Promise<void>;
   cambiarEstadoMasivoEnvios: (ids: number[], nuevoEstado: EstadoEnvio) => Promise<void>;
   eliminarEnvio: (envioId: number) => Promise<void>;
+  eliminarEnviosMasivo: (params: {
+    enviosSeleccionados: Envio[];
+    incluirEntregados: boolean;
+    descargarCopia: boolean;
+    onProgreso?: (progreso: ProgresoEliminacionEnvios) => void;
+    debeDetener?: () => boolean;
+  }) => Promise<ResultadoEliminacionMasivaEnvios>;
+  registrosEliminacion: RegistroEliminacionEnvios[];
+  cargandoRegistrosEliminacion: boolean;
 
   vista: VistaActiva;
   setVista: (v: VistaActiva) => void;
@@ -242,17 +274,55 @@ function sanitizarReferenciaEnvio(input: string, fechaStr: string, idEnvio: numb
   return limpia || generarReferenciaEnvioAuto(fechaStr, idEnvio);
 }
 
-function esErrorPermisosFirestore(error: unknown): boolean {
-  const codigo =
-    typeof error === 'object' && error !== null && 'code' in error
-      ? String((error as { code: unknown }).code)
-      : '';
-  const msg = error instanceof Error ? error.message : String(error || '');
-  return (
-    codigo === 'permission-denied' ||
-    msg.includes('Missing or insufficient permissions') ||
-    msg.includes('PERMISSION_DENIED')
-  );
+function sanitizarLineaPedidoParaActualizacion(
+  l: LineaPedido,
+  idx: number,
+  pedidoId: number
+): LineaPedido {
+  const idEntero = Math.max(1, Math.trunc(Number(pedidoId) || 1));
+  const idLimpio =
+    String(l.id || `l-${idEntero}-${idx + 1}`)
+      .trim()
+      .slice(0, 64) || `l-${idEntero}-${idx + 1}`;
+  const limpia: LineaPedido = {
+    id: idLimpio,
+    producto: String(l.producto || '').trim().slice(0, 240),
+    cantidad: Math.max(1, Math.trunc(Number(l.cantidad) || 1)),
+    numeroBultoPedido: idx + 1,
+  };
+  if (
+    l.envioId !== undefined &&
+    l.envioId !== null &&
+    Number.isInteger(Number(l.envioId)) &&
+    Number(l.envioId) > 0
+  ) {
+    limpia.envioId = Math.trunc(Number(l.envioId));
+  }
+  if (typeof l.entregado === 'boolean') {
+    limpia.entregado = l.entregado;
+  }
+  if (l.entregado === true && l.entregadoEn !== undefined && l.entregadoEn !== null) {
+    limpia.entregadoEn = l.entregadoEn;
+  }
+  return limpia;
+}
+
+function obtenerRepresentanteFallo(
+  defaultOp: OperationType,
+  defaultPath: string,
+  ultimoRead: OperacionLoteFirestore | null,
+  escrituras: OperacionLoteFirestore[]
+): { op: OperationType; path: string } {
+  if (escrituras.length === 1) {
+    return escrituras[0];
+  }
+  if (escrituras.length > 1) {
+    return { op: defaultOp, path: defaultPath };
+  }
+  if (ultimoRead) {
+    return ultimoRead;
+  }
+  return { op: defaultOp, path: defaultPath };
 }
 
 /**
@@ -277,13 +347,17 @@ function serializarPedidoParaFirestore(
     .toUpperCase()
     .slice(0, 3);
 
+  const esTimestampFirestore = (v: unknown): boolean =>
+    v instanceof Timestamp ||
+    (typeof v === 'object' &&
+      v !== null &&
+      'toDate' in v &&
+      typeof (v as { toDate?: unknown }).toDate === 'function');
+
   const historialBase =
     pedido.historialEstados && pedido.historialEstados.length > 0
       ? pedido.historialEstados.slice(0, 50).map((h) => {
-          const esTimestamp =
-            typeof h.fecha === 'object' &&
-            h.fecha !== null &&
-            ('toDate' in h.fecha || 'seconds' in h.fecha || h.fecha instanceof Date);
+          const esTimestamp = esTimestampFirestore(h.fecha) || h.fecha instanceof Date;
           return {
             estado: h.estado,
             fecha: esTimestamp
@@ -314,10 +388,23 @@ function serializarPedidoParaFirestore(
       ? { envioId: Math.max(1, Math.trunc(Number(l.envioId))) }
       : {}),
     ...(typeof l.entregado === 'boolean' ? { entregado: l.entregado } : {}),
-    ...(l.entregado === true && l.entregadoEn !== undefined && l.entregadoEn !== null
+    ...(l.entregado === true && esTimestampFirestore(l.entregadoEn)
       ? { entregadoEn: l.entregadoEn }
       : {}),
   }));
+
+  const creadoPorExistente = existente?.creadoPor ?? pedido.creadoPor;
+  const creadoPorValido =
+    typeof creadoPorExistente === 'string' &&
+    creadoPorExistente.length >= 1 &&
+    creadoPorExistente.length <= 128 &&
+    creadoPorExistente.trim().length >= 1
+      ? creadoPorExistente
+      : uidActual;
+  const creadoEnExistente = existente?.creadoEn ?? pedido.creadoEn;
+  const creadoEnValido = esTimestampFirestore(creadoEnExistente)
+    ? creadoEnExistente
+    : serverTimestamp();
 
   const docData: Record<string, unknown> = {
     id: idEntero,
@@ -325,19 +412,19 @@ function serializarPedidoParaFirestore(
     estado: pedido.estado,
     notas: String(pedido.notas || '').slice(0, 1000),
     destinatario: {
-      nombre: String(pedido.destinatario.nombre || '').trim().slice(0, 120),
-      apellidos: String(pedido.destinatario.apellidos || '').trim().slice(0, 160),
-      email: String(pedido.destinatario.email || '').trim().slice(0, 160),
-      telefono: String(pedido.destinatario.telefono || '').trim().slice(0, 40),
-      direccion: String(pedido.destinatario.direccion || '').trim().slice(0, 240),
-      codigoPostal: String(pedido.destinatario.codigoPostal || '').trim().slice(0, 20),
-      ciudad: String(pedido.destinatario.ciudad || '').trim().slice(0, 120),
+      nombre: String(pedido.destinatario?.nombre || '').trim().slice(0, 120),
+      apellidos: String(pedido.destinatario?.apellidos || '').trim().slice(0, 160),
+      email: String(pedido.destinatario?.email || '').trim().slice(0, 160),
+      telefono: String(pedido.destinatario?.telefono || '').trim().slice(0, 40),
+      direccion: String(pedido.destinatario?.direccion || '').trim().slice(0, 240),
+      codigoPostal: String(pedido.destinatario?.codigoPostal || '').trim().slice(0, 20),
+      ciudad: String(pedido.destinatario?.ciudad || '').trim().slice(0, 120),
       pais: paisLimpio.length >= 2 ? paisLimpio : 'ES',
     },
     lineas: lineasLimpias,
     historialEstados: historialBase,
-    creadoPor: esNuevo ? uidActual : existente?.creadoPor || pedido.creadoPor || uidActual,
-    creadoEn: esNuevo ? serverTimestamp() : existente?.creadoEn || pedido.creadoEn || serverTimestamp(),
+    creadoPor: esNuevo ? uidActual : creadoPorValido,
+    creadoEn: esNuevo ? serverTimestamp() : creadoEnValido,
     actualizadoEn: serverTimestamp(),
   };
 
@@ -490,6 +577,10 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const [ticketsEnvio, setTicketsEnvio] = useState<TicketEnvio[]>([]);
   const [ticketRecienCreadoPreview, setTicketRecienCreadoPreview] =
     useState<TicketEnvio | null>(null);
+  const [registrosEliminacion, setRegistrosEliminacion] = useState<RegistroEliminacionEnvios[]>(
+    []
+  );
+  const [cargandoRegistrosEliminacion, setCargandoRegistrosEliminacion] = useState<boolean>(false);
   const [errorFatalFirestore, setErrorFatalFirestore] = useState<Error | null>(null);
 
   const [tema, setTema] = useState<'light' | 'dark'>(cargarTemaInicial);
@@ -731,6 +822,43 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
     return () => unsubscribe();
   }, [authEstado, firebaseUser, userProfile]);
 
+  // Suscripción en tiempo real al historial de eliminaciones (exclusivo admin)
+  useEffect(() => {
+    if (
+      authEstado !== 'autenticado' ||
+      !firebaseUser ||
+      userProfile?.rol !== 'admin'
+    ) {
+      setRegistrosEliminacion([]);
+      setCargandoRegistrosEliminacion(false);
+      return;
+    }
+
+    setCargandoRegistrosEliminacion(true);
+    const q = query(collection(db, 'registroEliminaciones'), orderBy('fecha', 'desc'));
+    const unsubscribe = onSnapshot(
+      q,
+      (snapshot) => {
+        const lista = snapshot.docs.map((docSnap) => ({
+          ...(docSnap.data() as Omit<RegistroEliminacionEnvios, 'id'>),
+          id: docSnap.id,
+        }));
+        setRegistrosEliminacion(lista);
+        setCargandoRegistrosEliminacion(false);
+      },
+      (error) => {
+        setCargandoRegistrosEliminacion(false);
+        try {
+          handleFirestoreError(error, OperationType.GET, 'registroEliminaciones');
+        } catch (wrapped) {
+          setErrorFatalFirestore(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
+        }
+      }
+    );
+
+    return () => unsubscribe();
+  }, [authEstado, firebaseUser, userProfile]);
+
   // Reconciliación idempotente de entregasNacex para envíos previos o cerrados por Nacex
   useEffect(() => {
     if (
@@ -746,18 +874,25 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
     const pedidosMap = new Map<number, Pedido>(pedidos.map((p) => [p.id, p]));
     const existentesPorDocId = new Map<string, EntregaNacex>(
-      entregasNacex.map((d) => [d.id, d])
+      entregasNacex
+        .filter((d) => d.envioEliminado !== true)
+        .map((d) => [d.id, d])
     );
 
     const enviosPorId = new Map<number, Envio>(envios.map((e) => [e.id, e]));
     const escriturasPendientes = planificarSincronizacionEntregasNacex({
-      envios: envios.filter((e) => e.estado === 'Enviado' || entregasNacex.some((d) => d.envioId === e.id && d.estado === 'Pendiente')),
+      envios: envios.filter((e) => e.estado === 'Enviado' || entregasNacex.some((d) => d.envioId === e.id && d.estado === 'Pendiente' && d.envioEliminado !== true)),
       pedidosMap,
       existentesPorDocId,
       envioIdsEliminados: Array.from(
         new Set(
           entregasNacex
-            .filter((d) => d.estado === 'Pendiente' && !enviosPorId.has(d.envioId))
+            .filter(
+              (d) =>
+                d.estado === 'Pendiente' &&
+                d.envioEliminado !== true &&
+                !enviosPorId.has(d.envioId)
+            )
             .map((d) => d.envioId)
         )
       ),
@@ -1108,9 +1243,10 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
         throw new Error('Solo un administrador puede modificar la configuración del ticket.');
       }
       const limpia = sanitizarConfigTicket(cfg);
-      const nombreUsuario = (userProfile.nombre || userProfile.usuario || 'Admin')
-        .trim()
-        .slice(0, 120);
+      const nombreUsuario =
+        (userProfile.nombre || userProfile.usuario || 'Admin').trim().slice(0, 120) || 'Admin';
+      const opDefault = OperationType.WRITE;
+      const rutaConfig = 'config/ticket';
       try {
         await setDoc(doc(db, 'config', 'ticket'), {
           ...limpia,
@@ -1122,23 +1258,20 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
           titulo: 'Configuración del ticket guardada',
         });
       } catch (error) {
+        const msgSeguro = registrarYFormatearErrorFirestore(error, opDefault, rutaConfig);
         if (esErrorPermisosFirestore(error)) {
           try {
-            handleFirestoreError(error, OperationType.WRITE, 'config/ticket');
+            handleFirestoreError(error, opDefault, rutaConfig);
           } catch (wrapped) {
             setErrorFatalFirestore(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
           }
         }
-        const msg =
-          error instanceof Error && error.message
-            ? error.message
-            : 'No se pudo guardar la configuración del ticket.';
         agregarToast({
           tipo: 'error',
           titulo: 'Error al guardar configuración',
-          descripcion: msg,
+          descripcion: msgSeguro,
         });
-        throw new Error(msg);
+        throw new Error(msgSeguro);
       }
     },
     [userProfile, agregarToast]
@@ -1161,23 +1294,34 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
         throw new Error('El ticket debe tener al menos una línea.');
       }
       const esAdmin = userProfile.rol === 'admin';
-      const nombreUsuario = (userProfile.nombre || userProfile.usuario || 'Usuario')
-        .trim()
-        .slice(0, 120);
+      const nombreUsuario =
+        (userProfile.nombre || userProfile.usuario || 'Usuario').trim().slice(0, 120) || 'Usuario';
+
+      const rutaTicket = `ticketsEnvio/${params.envioId}`;
+      let ultimaLectura: { op: OperationType; path: string } | null = null;
+      const escriturasPlaneadas: Array<{ op: OperationType; path: string }> = [];
 
       try {
         const ticketFinal = await runTransaction(db, async (transaction) => {
+          escriturasPlaneadas.length = 0;
           const ahoraTs = Timestamp.now();
           const ticketRef = doc(db, 'ticketsEnvio', String(params.envioId));
           const envioRef = doc(db, 'envios', String(params.envioId));
           const cfgTicketRef = doc(db, 'config', 'ticket');
-          const contadorTicketsRef = doc(db, 'config', 'contadorTickets');
 
-          const [ticketSnap, envioSnap, cfgSnap, contadorSnap] = await Promise.all([
-            transaction.get(ticketRef),
-            transaction.get(envioRef),
-            transaction.get(cfgTicketRef),
-            transaction.get(contadorTicketsRef),
+          const leerDoc = async (ruta: string, ref: ReturnType<typeof doc>) => {
+            try {
+              return await transaction.get(ref);
+            } catch (readErr) {
+              ultimaLectura = { op: OperationType.GET, path: ruta };
+              throw readErr;
+            }
+          };
+
+          const [ticketSnap, envioSnap, cfgSnap] = await Promise.all([
+            leerDoc(rutaTicket, ticketRef),
+            leerDoc(`envios/${params.envioId}`, envioRef),
+            leerDoc('config/ticket', cfgTicketRef),
           ]);
 
           if (!envioSnap.exists()) {
@@ -1203,34 +1347,74 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
           const anchoLimpio: AnchoPapelTicket = params.anchoPapel === 58 ? 58 : 80;
 
           if (ticketSnap.exists()) {
-            const actual = ticketSnap.data() as TicketEnvio;
-            transaction.update(ticketRef, {
-              lineas: calc.lineas,
+            const rawActual = ticketSnap.data() as Record<string, unknown>;
+            const actual = rawActual as unknown as TicketEnvio;
+            if (ticketRequiereMigracionEsquema(rawActual)) {
+              const anioActual =
+                typeof rawActual.anio === 'number' && Number.isFinite(rawActual.anio)
+                  ? Math.trunc(rawActual.anio)
+                  : formatearFechaHoraAndorra(ahoraTs.toDate()).anio;
+              const serieActual =
+                typeof rawActual.serie === 'string' && rawActual.serie.trim()
+                  ? rawActual.serie
+                  : cfgEfectiva.serie;
+              const corrActual =
+                typeof rawActual.correlativo === 'number' && Number.isFinite(rawActual.correlativo)
+                  ? Math.max(1, Math.trunc(rawActual.correlativo))
+                  : 1;
+              const ticketMigrado = construirPayloadTicketEnvio({
+                envioId:
+                  typeof rawActual.envioId === 'number' && Number.isFinite(rawActual.envioId)
+                    ? rawActual.envioId
+                    : envioData.id,
+                envioReferencia:
+                  typeof rawActual.envioReferencia === 'string' && rawActual.envioReferencia.trim()
+                    ? rawActual.envioReferencia
+                    : params.envioReferencia || envioData.referencia,
+                numero:
+                  typeof rawActual.numero === 'string' && rawActual.numero.trim()
+                    ? rawActual.numero
+                    : formatearNumeroTicket(anioActual, serieActual, corrActual),
+                serie: serieActual,
+                anio: anioActual,
+                correlativo: corrActual,
+                fecha: rawActual.fecha ?? ahoraTs,
+                calc,
+                formaPago: formaPagoLimpia,
+                anchoPapel: anchoLimpio,
+                atendidoPor:
+                  typeof rawActual.atendidoPor === 'string' && rawActual.atendidoPor.trim()
+                    ? rawActual.atendidoPor
+                    : nombreUsuario,
+                creadoPor:
+                  typeof rawActual.creadoPor === 'string' && rawActual.creadoPor.trim()
+                    ? rawActual.creadoPor
+                    : uid,
+                creadoEn: rawActual.creadoEn ?? rawActual.fecha ?? ahoraTs,
+                actualizadoEn: serverTimestamp(),
+                impresiones: Array.isArray(rawActual.impresiones)
+                  ? (rawActual.impresiones as TicketEnvio['impresiones'])
+                  : [],
+              });
+              escriturasPlaneadas.push({ op: OperationType.UPDATE, path: rutaTicket });
+              transaction.set(ticketRef, ticketMigrado);
+              return {
+                ...ticketMigrado,
+                actualizadoEn: ahoraTs,
+              };
+            }
+
+            const actualizacion = construirActualizacionTicketEnvio({
+              calc,
               formaPago: formaPagoLimpia,
               anchoPapel: anchoLimpio,
-              preciosConIgi: calc.preciosConIgi,
-              reglaRedondeo: calc.reglaRedondeo,
-              baseTotalCent: calc.baseTotalCent,
-              igiTotalCent: calc.igiTotalCent,
-              totalAntesRedondeoCent: calc.totalAntesRedondeoCent,
-              redondeoCent: calc.redondeoCent,
-              totalCent: calc.totalCent,
-              desgloseIgi: calc.desgloseIgi,
               actualizadoEn: serverTimestamp(),
             });
+            escriturasPlaneadas.push({ op: OperationType.UPDATE, path: rutaTicket });
+            transaction.update(ticketRef, actualizacion);
             return {
               ...actual,
-              lineas: calc.lineas,
-              formaPago: formaPagoLimpia,
-              anchoPapel: anchoLimpio,
-              preciosConIgi: calc.preciosConIgi,
-              reglaRedondeo: calc.reglaRedondeo,
-              baseTotalCent: calc.baseTotalCent,
-              igiTotalCent: calc.igiTotalCent,
-              totalAntesRedondeoCent: calc.totalAntesRedondeoCent,
-              redondeoCent: calc.redondeoCent,
-              totalCent: calc.totalCent,
-              desgloseIgi: calc.desgloseIgi,
+              ...actualizacion,
               actualizadoEn: ahoraTs,
             };
           }
@@ -1238,52 +1422,62 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
           const { anio } = formatearFechaHoraAndorra(ahoraTs.toDate());
           const serie = cfgEfectiva.serie;
           const periodoKey = clavePeriodoTicket(anio, serie);
-          const anterior = contadorSnap.exists()
-            ? Number((contadorSnap.data() as Record<string, unknown>)[periodoKey] || 0)
+          const contadorPeriodoRef = doc(db, 'contadoresTickets', periodoKey);
+          const contadorPeriodoSnap = await leerDoc(
+            `contadoresTickets/${periodoKey}`,
+            contadorPeriodoRef
+          );
+          const rawContadorValor = contadorPeriodoSnap.exists()
+            ? (contadorPeriodoSnap.data() as { ultimoCorrelativo?: unknown }).ultimoCorrelativo
             : 0;
-          const correlativo = Math.max(0, Math.trunc(anterior)) + 1;
+          const anterior =
+            typeof rawContadorValor === 'number' &&
+            Number.isInteger(rawContadorValor) &&
+            rawContadorValor >= 0
+              ? rawContadorValor
+              : 0;
+          const correlativo = contadorPeriodoSnap.exists() ? anterior + 1 : 1;
           const numero = formatearNumeroTicket(anio, serie, correlativo);
 
-          const nuevoTicket: TicketEnvio = {
-            envioId: envioData.id,
-            envioReferencia: (params.envioReferencia || envioData.referencia).slice(0, 32),
+          const nuevoTicket = construirPayloadTicketEnvio({
+            envioId: params.envioId,
+            envioReferencia: params.envioReferencia || envioData.referencia || `ENV-${params.envioId}`,
             numero,
             serie,
             anio,
             correlativo,
             fecha: ahoraTs,
-            lineas: calc.lineas,
+            calc,
             formaPago: formaPagoLimpia,
             anchoPapel: anchoLimpio,
-            preciosConIgi: calc.preciosConIgi,
-            reglaRedondeo: calc.reglaRedondeo,
-            baseTotalCent: calc.baseTotalCent,
-            igiTotalCent: calc.igiTotalCent,
-            totalAntesRedondeoCent: calc.totalAntesRedondeoCent,
-            redondeoCent: calc.redondeoCent,
-            totalCent: calc.totalCent,
-            desgloseIgi: calc.desgloseIgi,
             atendidoPor: nombreUsuario,
             creadoPor: uid,
             creadoEn: serverTimestamp(),
             actualizadoEn: serverTimestamp(),
             impresiones: [],
-          };
+          });
 
-          if (contadorSnap.exists()) {
-            transaction.update(contadorTicketsRef, {
-              [periodoKey]: correlativo,
-              ultimoPeriodo: periodoKey,
+          if (contadorPeriodoSnap.exists()) {
+            escriturasPlaneadas.push({
+              op: OperationType.UPDATE,
+              path: `contadoresTickets/${periodoKey}`,
+            });
+            transaction.update(contadorPeriodoRef, {
+              ultimoCorrelativo: correlativo,
               actualizadoEn: serverTimestamp(),
             });
           } else {
-            transaction.set(contadorTicketsRef, {
-              [periodoKey]: correlativo,
-              ultimoPeriodo: periodoKey,
+            escriturasPlaneadas.push({
+              op: OperationType.CREATE,
+              path: `contadoresTickets/${periodoKey}`,
+            });
+            transaction.set(contadorPeriodoRef, {
+              ultimoCorrelativo: correlativo,
               actualizadoEn: serverTimestamp(),
             });
           }
 
+          escriturasPlaneadas.push({ op: OperationType.CREATE, path: rutaTicket });
           transaction.set(ticketRef, nuevoTicket);
           return {
             ...nuevoTicket,
@@ -1298,15 +1492,34 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
         });
         return ticketFinal;
       } catch (error) {
-        if (esErrorPermisosFirestore(error)) {
-          try {
-            handleFirestoreError(error, OperationType.WRITE, `ticketsEnvio/${params.envioId}`);
-          } catch (wrapped) {
-            setErrorFatalFirestore(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
-          }
-        }
-        const msg =
-          error instanceof Error && error.message ? error.message : 'No se pudo guardar el ticket.';
+        const fallo = obtenerRepresentanteFallo(
+          OperationType.WRITE,
+          rutaTicket,
+          ultimaLectura,
+          escriturasPlaneadas
+        );
+        const esValidacionLocal =
+          error instanceof Error &&
+          (error.message.includes('no existe.') ||
+            error.message.includes('Operadores') ||
+            error.message.includes('operadores'));
+        const mensajeLote = formatearErrorLoteFirestore({
+          contexto: `el guardado del ticket del envío #${params.envioId}`,
+          operaciones: escriturasPlaneadas,
+          ultimaLectura,
+          error,
+          fallbackOp: fallo.op,
+          fallbackPath: fallo.path,
+        });
+        console.error('Error en transacción de ticket Firestore:', mensajeLote, {
+          escriturasPlaneadas,
+          ultimaLectura,
+          code: extraerCodigoErrorFirestore(error) || null,
+          uid: auth.currentUser?.uid || null,
+          rawError: error,
+        });
+
+        const msg = esValidacionLocal ? (error as Error).message : mensajeLote;
         agregarToast({
           tipo: 'error',
           titulo: 'Error al guardar ticket',
@@ -1323,14 +1536,16 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
       if (!userProfile || userProfile.rol === 'nacex' || userProfile.rol === 'persona_envio') {
         throw new Error('No tienes permisos para imprimir tickets.');
       }
-      const nombreUsuario = (userProfile.nombre || userProfile.usuario || 'Usuario')
-        .trim()
-        .slice(0, 120);
+      const nombreUsuario =
+        (userProfile.nombre || userProfile.usuario || 'Usuario').trim().slice(0, 120) || 'Usuario';
       const anchoLimpio: AnchoPapelTicket = anchoPapel === 58 ? 58 : 80;
+      const rutaTicket = `ticketsEnvio/${envioId}`;
+      let opActual = OperationType.GET;
 
       try {
         const esCopiaRegistrada = await runTransaction(db, async (transaction) => {
           const ticketRef = doc(db, 'ticketsEnvio', String(envioId));
+          opActual = OperationType.GET;
           const snap = await transaction.get(ticketRef);
           if (!snap.exists()) {
             throw new Error('El ticket no existe todavía.');
@@ -1347,6 +1562,7 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
               copia,
             },
           ]);
+          opActual = OperationType.UPDATE;
           transaction.update(ticketRef, {
             impresiones: nuevasImpresiones,
             anchoPapel: anchoLimpio,
@@ -1357,17 +1573,18 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
         return esCopiaRegistrada;
       } catch (error) {
+        const msgSeguro = registrarYFormatearErrorFirestore(error, opActual, rutaTicket);
         if (esErrorPermisosFirestore(error)) {
           try {
-            handleFirestoreError(error, OperationType.UPDATE, `ticketsEnvio/${envioId}`);
+            handleFirestoreError(error, opActual, rutaTicket);
           } catch (wrapped) {
             setErrorFatalFirestore(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
           }
         }
         const msg =
-          error instanceof Error && error.message
+          error instanceof Error && error.message.includes('no existe todavía')
             ? error.message
-            : 'No se pudo registrar la impresión del ticket.';
+            : msgSeguro;
         throw new Error(msg);
       }
     },
@@ -1391,9 +1608,8 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
       const personaEnvioLimpia = String(params.personaEnvio || '').trim().slice(0, 120);
 
       const esAdmin = userProfile.rol === 'admin';
-      const nombreUsuario = (userProfile.nombre || userProfile.usuario || 'Usuario')
-        .trim()
-        .slice(0, 120);
+      const nombreUsuario =
+        (userProfile.nombre || userProfile.usuario || 'Usuario').trim().slice(0, 120) || 'Usuario';
       const maxIdEnMemoria = envios.reduce((max, e) => Math.max(max, e.id), 0);
 
       const itemsPorPedido = new Map<number, SeleccionBultoItem[]>();
@@ -1407,6 +1623,11 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
       const estadoInicial: EstadoEnvio = params.estado || 'Enviado';
       const esEntregaDirecta = estadoInicial === 'Entregado';
       const conTicket = Boolean(params.ticket && params.ticket.lineas.length > 0);
+      let ultimaLectura: OperacionLoteFirestore | null = null;
+      const escriturasPlaneadas: OperacionLoteFirestore[] = [];
+      let idEnvioObjetivo = maxIdEnMemoria + 1;
+      let periodoTicketObjetivo = '';
+      let entregaDocIdsObjetivo: string[] = [];
 
       try {
         const enviosExistentesRelacionadosIds =
@@ -1419,28 +1640,45 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
           pedidosCompletados,
           ticketCreado,
         } = await runTransaction(db, async (transaction) => {
+          escriturasPlaneadas.length = 0;
           const ahoraTs = Timestamp.now();
           const contadorRef = doc(db, 'config', 'contadorEnvios');
           const cfgTicketRef = doc(db, 'config', 'ticket');
-          const contadorTicketsRef = doc(db, 'config', 'contadorTickets');
           const pedidoRefs = pedidoIdsUnicos.map((pid) => doc(db, 'pedidos', String(pid)));
           const otrosEnvioRefs = enviosExistentesRelacionadosIds.map((eid) =>
             doc(db, 'envios', String(eid))
           );
 
-          const [contadorSnap, pedidoSnaps, otrosEnvioSnaps, cfgTicketSnap, contadorTicketsSnap] =
+          const leerDoc = async (ruta: string, ref: ReturnType<typeof doc>) => {
+            try {
+              return await transaction.get(ref);
+            } catch (readErr) {
+              ultimaLectura = { op: OperationType.GET, path: ruta };
+              throw readErr;
+            }
+          };
+
+          const [contadorSnap, pedidoSnaps, otrosEnvioSnaps, cfgTicketSnap] =
             await Promise.all([
-              transaction.get(contadorRef),
-              Promise.all(pedidoRefs.map((ref) => transaction.get(ref))),
-              Promise.all(otrosEnvioRefs.map((ref) => transaction.get(ref))),
-              conTicket ? transaction.get(cfgTicketRef) : Promise.resolve(null),
-              conTicket ? transaction.get(contadorTicketsRef) : Promise.resolve(null),
+              leerDoc('config/contadorEnvios', contadorRef),
+              Promise.all(
+                pedidoRefs.map((ref, idx) =>
+                  leerDoc(`pedidos/${pedidoIdsUnicos[idx]}`, ref)
+                )
+              ),
+              Promise.all(
+                otrosEnvioRefs.map((ref, idx) =>
+                  leerDoc(`envios/${enviosExistentesRelacionadosIds[idx]}`, ref)
+                )
+              ),
+              conTicket ? leerDoc('config/ticket', cfgTicketRef) : Promise.resolve(null),
             ]);
 
           const ultimoIdContador = contadorSnap.exists()
             ? Number((contadorSnap.data() as { ultimoId?: number }).ultimoId || 0)
             : 0;
           const nuevoIdGenerado = Math.max(ultimoIdContador, maxIdEnMemoria) + 1;
+          idEnvioObjetivo = nuevoIdGenerado;
 
           const pedidosMap = new Map<number, Pedido>();
           for (let i = 0; i < pedidoIdsUnicos.length; i++) {
@@ -1473,7 +1711,9 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
           const extraPedidosMap = new Map<number, Pedido>();
           if (extraPedidoIds.length > 0) {
             const extraSnaps = await Promise.all(
-              extraPedidoIds.map((pid) => transaction.get(doc(db, 'pedidos', String(pid))))
+              extraPedidoIds.map((pid) =>
+                leerDoc(`pedidos/${pid}`, doc(db, 'pedidos', String(pid)))
+              )
             );
             for (let i = 0; i < extraPedidoIds.length; i++) {
               if (extraSnaps[i].exists()) {
@@ -1489,7 +1729,9 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
             const ped = pedidosMap.get(pid)!;
             lineasActualizadasPorPedido.set(
               pid,
-              normalizarNumeracionLineasPedido((ped.lineas || []).map((l) => ({ ...l })))
+              (ped.lineas || []).map((l, idx) =>
+                sanitizarLineaPedidoParaActualizacion(l, idx, pid)
+              )
             );
           }
 
@@ -1596,6 +1838,7 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
             pedidosMap: pedidosMapFinal,
             existentesPorDocId: new Map(),
           });
+          entregaDocIdsObjetivo = escriturasEntregasNacex.map((op) => op.docId);
 
           const enviosParaRecalculo: Envio[] = [
             ...otrosEnviosExistentes,
@@ -1605,6 +1848,8 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
           let ticketParaGuardar: TicketEnvio | null = null;
           let periodoTicket = '';
           let correlativoTicket = 0;
+          let contadorPeriodoRef: ReturnType<typeof doc> | null = null;
+          let contadorPeriodoExiste = false;
           if (conTicket && params.ticket) {
             const cfgEfectiva =
               cfgTicketSnap && cfgTicketSnap.exists()
@@ -1613,13 +1858,23 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
             const { anio } = formatearFechaHoraAndorra(ahoraTs.toDate());
             const serie = cfgEfectiva.serie;
             periodoTicket = clavePeriodoTicket(anio, serie);
+            periodoTicketObjetivo = periodoTicket;
+            contadorPeriodoRef = doc(db, 'contadoresTickets', periodoTicket);
+            const contadorPeriodoSnap = await leerDoc(
+              `contadoresTickets/${periodoTicket}`,
+              contadorPeriodoRef
+            );
+            contadorPeriodoExiste = contadorPeriodoSnap.exists();
+            const rawContadorValor = contadorPeriodoExiste
+              ? (contadorPeriodoSnap.data() as { ultimoCorrelativo?: unknown }).ultimoCorrelativo
+              : 0;
             const contadorAnterior =
-              contadorTicketsSnap && contadorTicketsSnap.exists()
-                ? Number(
-                    (contadorTicketsSnap.data() as Record<string, unknown>)[periodoTicket] || 0
-                  )
+              typeof rawContadorValor === 'number' &&
+              Number.isInteger(rawContadorValor) &&
+              rawContadorValor >= 0
+                ? rawContadorValor
                 : 0;
-            correlativoTicket = Math.max(0, Math.trunc(contadorAnterior)) + 1;
+            correlativoTicket = contadorPeriodoExiste ? contadorAnterior + 1 : 1;
             const numeroTicket = formatearNumeroTicket(anio, serie, correlativoTicket);
             const calcTicket = calcularDesgloseYTotalTicket(
               params.ticket.lineas,
@@ -1627,7 +1882,7 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
               cfgEfectiva.reglaRedondeo
             );
 
-            ticketParaGuardar = {
+            ticketParaGuardar = construirPayloadTicketEnvio({
               envioId: nuevoIdGenerado,
               envioReferencia: refFinal,
               numero: numeroTicket,
@@ -1635,46 +1890,56 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
               anio,
               correlativo: correlativoTicket,
               fecha: ahoraTs,
-              lineas: calcTicket.lineas,
-              formaPago: String(params.ticket.formaPago || '').trim().slice(0, 60),
-              anchoPapel: params.ticket.anchoPapel === 58 ? 58 : 80,
-              preciosConIgi: calcTicket.preciosConIgi,
-              reglaRedondeo: calcTicket.reglaRedondeo,
-              baseTotalCent: calcTicket.baseTotalCent,
-              igiTotalCent: calcTicket.igiTotalCent,
-              totalAntesRedondeoCent: calcTicket.totalAntesRedondeoCent,
-              redondeoCent: calcTicket.redondeoCent,
-              totalCent: calcTicket.totalCent,
-              desgloseIgi: calcTicket.desgloseIgi,
+              calc: calcTicket,
+              formaPago: params.ticket.formaPago,
+              anchoPapel: params.ticket.anchoPapel,
               atendidoPor: nombreUsuario,
               creadoPor: uid,
               creadoEn: serverTimestamp(),
               actualizadoEn: serverTimestamp(),
               impresiones: [],
-            };
+            });
           }
 
+          escriturasPlaneadas.push({
+            op: contadorSnap.exists() ? OperationType.UPDATE : OperationType.CREATE,
+            path: 'config/contadorEnvios',
+          });
           transaction.set(contadorRef, {
             ultimoId: nuevoIdGenerado,
             actualizadoEn: serverTimestamp(),
           });
 
+          escriturasPlaneadas.push({
+            op: OperationType.CREATE,
+            path: `envios/${nuevoIdGenerado}`,
+          });
           transaction.set(doc(db, 'envios', String(nuevoIdGenerado)), envioDocData);
 
-          if (ticketParaGuardar) {
-            if (contadorTicketsSnap && contadorTicketsSnap.exists()) {
-              transaction.update(contadorTicketsRef, {
-                [periodoTicket]: correlativoTicket,
-                ultimoPeriodo: periodoTicket,
+          if (ticketParaGuardar && contadorPeriodoRef) {
+            if (contadorPeriodoExiste) {
+              escriturasPlaneadas.push({
+                op: OperationType.UPDATE,
+                path: `contadoresTickets/${periodoTicket}`,
+              });
+              transaction.update(contadorPeriodoRef, {
+                ultimoCorrelativo: correlativoTicket,
                 actualizadoEn: serverTimestamp(),
               });
             } else {
-              transaction.set(contadorTicketsRef, {
-                [periodoTicket]: correlativoTicket,
-                ultimoPeriodo: periodoTicket,
+              escriturasPlaneadas.push({
+                op: OperationType.CREATE,
+                path: `contadoresTickets/${periodoTicket}`,
+              });
+              transaction.set(contadorPeriodoRef, {
+                ultimoCorrelativo: correlativoTicket,
                 actualizadoEn: serverTimestamp(),
               });
             }
+            escriturasPlaneadas.push({
+              op: OperationType.CREATE,
+              path: `ticketsEnvio/${nuevoIdGenerado}`,
+            });
             transaction.set(doc(db, 'ticketsEnvio', String(nuevoIdGenerado)), ticketParaGuardar);
           }
 
@@ -1685,6 +1950,10 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
               !sonBultosIguales(otroEnvio.bultos, resOtro.bultos) ||
               !sonResumenesIguales(otroEnvio.resumenPedidos, resOtro.resumenPedidos)
             ) {
+              escriturasPlaneadas.push({
+                op: OperationType.UPDATE,
+                path: `envios/${otroEnvio.id}`,
+              });
               transaction.update(doc(db, 'envios', String(otroEnvio.id)), {
                 bultos: resOtro.bultos,
                 resumenPedidos: resOtro.resumenPedidos,
@@ -1703,6 +1972,10 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
               lineasPedFinal.length > 0 &&
               lineasPedFinal.every((l) => l.entregado === true);
 
+            escriturasPlaneadas.push({
+              op: OperationType.UPDATE,
+              path: `pedidos/${pid}`,
+            });
             if (todasEntregadas && ped.estado !== 'Entregado') {
               const historialPedido = [
                 ...(ped.historialEstados || []).slice(-49),
@@ -1713,27 +1986,50 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
                   nota: `Entrega completa vía envío #${nuevoIdGenerado}`,
                 },
               ];
-              transaction.update(doc(db, 'pedidos', String(pid)), {
-                estado: 'Entregado',
-                historialEstados: historialPedido,
-                lineas: lineasPedFinal,
-                imputacionesEnvio: recalc.imputacionesEnvio,
-                importeTotal: recalc.importeTotal,
-                personaEnvio: recalc.personaEnvio,
-                actualizadoEn: serverTimestamp(),
-              });
+              const pedidoActualizadoPayload = serializarPedidoParaFirestore(
+                {
+                  ...ped,
+                  estado: 'Entregado',
+                  historialEstados: historialPedido,
+                  lineas: lineasPedFinal,
+                  imputacionesEnvio: recalc.imputacionesEnvio,
+                  importeTotal: recalc.importeTotal,
+                  personaEnvio: recalc.personaEnvio,
+                },
+                uid,
+                false,
+                ped
+              );
+              transaction.set(doc(db, 'pedidos', String(pid)), pedidoActualizadoPayload);
               pedidosCompletadosTx.push(pid);
             } else {
-              transaction.update(doc(db, 'pedidos', String(pid)), {
-                lineas: lineasPedFinal,
-                imputacionesEnvio: recalc.imputacionesEnvio,
-                importeTotal: recalc.importeTotal,
-                personaEnvio: recalc.personaEnvio,
-                actualizadoEn: serverTimestamp(),
-              });
+              const pedidoActualizadoPayload = serializarPedidoParaFirestore(
+                {
+                  ...ped,
+                  lineas: lineasPedFinal,
+                  imputacionesEnvio: recalc.imputacionesEnvio,
+                  importeTotal: recalc.importeTotal,
+                  personaEnvio: recalc.personaEnvio,
+                },
+                uid,
+                false,
+                ped
+              );
+              transaction.set(doc(db, 'pedidos', String(pid)), pedidoActualizadoPayload);
             }
           }
 
+          for (const opEnt of escriturasEntregasNacex) {
+            escriturasPlaneadas.push({
+              op:
+                opEnt.tipo === 'delete'
+                  ? OperationType.DELETE
+                  : opEnt.tipo === 'set'
+                    ? OperationType.CREATE
+                    : OperationType.UPDATE,
+              path: `entregasNacex/${opEnt.docId}`,
+            });
+          }
           aplicarEscriturasEntregasNacexEnTransaccion(transaction, escriturasEntregasNacex);
 
           return {
@@ -1784,17 +2080,56 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
         return nuevoId;
       } catch (error) {
-        if (esErrorPermisosFirestore(error)) {
+        const fallo = obtenerRepresentanteFallo(
+          OperationType.WRITE,
+          `envios/${idEnvioObjetivo}`,
+          ultimaLectura,
+          escriturasPlaneadas
+        );
+        const esValidacionLocal =
+          error instanceof Error &&
+          (error.message.includes('ya no existe') ||
+            error.message.includes('ya pertenece al envío') ||
+            error.message.includes('estado Entregado'));
+        const mensajeBaseLote = formatearErrorLoteFirestore({
+          contexto: `el guardado del envío #${idEnvioObjetivo}`,
+          operaciones: escriturasPlaneadas,
+          ultimaLectura,
+          error,
+          fallbackOp: fallo.op,
+          fallbackPath: fallo.path,
+        });
+
+        let detalleDiagnostico = '';
+        if (!esValidacionLocal && esErrorPermisosFirestore(error)) {
           try {
-            handleFirestoreError(error, OperationType.WRITE, 'envios');
-          } catch (wrapped) {
-            setErrorFatalFirestore(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
+            detalleDiagnostico = await diagnosticarFalloPermisosCreacionEnvio({
+              userProfile,
+              uid,
+              envioId: idEnvioObjetivo,
+              periodoTicket: periodoTicketObjetivo || undefined,
+              pedidoIds: pedidoIdsUnicos,
+              entregaDocIds: entregaDocIdsObjetivo,
+            });
+          } catch {
+            // No bloquear la notificación del error original si falla el pre-chequeo
           }
         }
-        const mensaje =
-          error instanceof Error && error.message
-            ? error.message
-            : 'No se pudo generar el envío.';
+
+        const mensajeLote = detalleDiagnostico
+          ? `${mensajeBaseLote}\n\n${detalleDiagnostico}`
+          : mensajeBaseLote;
+
+        console.error('Error en transacción al generar envío:', mensajeLote, {
+          envioId: idEnvioObjetivo,
+          escriturasPlaneadas,
+          ultimaLectura,
+          code: extraerCodigoErrorFirestore(error) || null,
+          uid: auth.currentUser?.uid || null,
+          rawError: error,
+        });
+
+        const mensaje = esValidacionLocal ? (error as Error).message : mensajeLote;
         agregarToast({
           tipo: 'error',
           titulo: 'Error al generar envío',
@@ -2048,6 +2383,11 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
           titulo: `Añadidos ${agregados} ${agregados === 1 ? 'bulto' : 'bultos'} al envío #${envioId}`,
         });
       } catch (error) {
+        const msgSeguro = registrarYFormatearErrorFirestore(
+          error,
+          OperationType.UPDATE,
+          `envios/${envioId}`
+        );
         if (esErrorPermisosFirestore(error)) {
           try {
             handleFirestoreError(error, OperationType.UPDATE, `envios/${envioId}`);
@@ -2056,9 +2396,10 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
           }
         }
         const mensaje =
-          error instanceof Error && error.message
+          error instanceof Error &&
+          (error.message.includes('ya no existe') || error.message.includes('estado Entregado'))
             ? error.message
-            : 'No se pudieron añadir los bultos al envío.';
+            : msgSeguro;
         agregarToast({
           tipo: 'error',
           titulo: 'Error al añadir bultos',
@@ -2365,6 +2706,11 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
           descripcion: `Estado: ${envioActualizado.estado}`,
         });
       } catch (error) {
+        const msgSeguro = registrarYFormatearErrorFirestore(
+          error,
+          OperationType.UPDATE,
+          `envios/${envioActualizado.id}`
+        );
         if (esErrorPermisosFirestore(error)) {
           try {
             handleFirestoreError(error, OperationType.UPDATE, `envios/${envioActualizado.id}`);
@@ -2372,7 +2718,9 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
             setErrorFatalFirestore(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
           }
         }
-        const mensaje = traducirErrorTransaccionEntrega(error);
+        const mensaje = esErrorPermisosFirestore(error)
+          ? msgSeguro
+          : traducirErrorTransaccionEntrega(error);
         agregarToast({
           tipo: 'error',
           titulo: 'Error al guardar envío',
@@ -2617,6 +2965,11 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
           descripcion: 'El producto vuelve a estar disponible en su pedido de origen.',
         });
       } catch (error) {
+        const msgSeguro = registrarYFormatearErrorFirestore(
+          error,
+          OperationType.UPDATE,
+          `envios/${envioId}`
+        );
         if (esErrorPermisosFirestore(error)) {
           try {
             handleFirestoreError(error, OperationType.UPDATE, `envios/${envioId}`);
@@ -2625,9 +2978,10 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
           }
         }
         const mensaje =
-          error instanceof Error && error.message
+          error instanceof Error &&
+          (error.message.includes('ya no existe') || error.message.includes('estado Entregado'))
             ? error.message
-            : 'No se pudo quitar el bulto del envío.';
+            : msgSeguro;
         agregarToast({
           tipo: 'error',
           titulo: 'Error al quitar bulto',
@@ -2799,11 +3153,8 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
               : `${actualizables.length} envío${actualizables.length === 1 ? '' : 's'} modificado${actualizables.length === 1 ? '' : 's'}`,
         });
       } catch (error) {
-        const codigo =
-          typeof error === 'object' && error !== null && 'code' in error
-            ? String((error as { code: unknown }).code)
-            : '';
-        if (codigo === 'permission-denied') {
+        const msgSeguro = registrarYFormatearErrorFirestore(error, OperationType.UPDATE, 'envios');
+        if (esErrorPermisosFirestore(error)) {
           try {
             handleFirestoreError(error, OperationType.UPDATE, 'envios');
           } catch (wrapped) {
@@ -2814,7 +3165,7 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
         agregarToast({
           tipo: 'error',
           titulo: 'Error al cambiar estado de envíos',
-          descripcion: traducirErrorSincronizacion(error),
+          descripcion: msgSeguro || traducirErrorSincronizacion(error),
         });
       }
     },
@@ -2980,6 +3331,11 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
           descripcion: 'Los productos incluidos han quedado libres en sus pedidos de origen.',
         });
       } catch (error) {
+        const msgSeguro = registrarYFormatearErrorFirestore(
+          error,
+          OperationType.DELETE,
+          `envios/${envioId}`
+        );
         if (esErrorPermisosFirestore(error)) {
           try {
             handleFirestoreError(error, OperationType.DELETE, `envios/${envioId}`);
@@ -2987,19 +3343,89 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
             setErrorFatalFirestore(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
           }
         }
-        const mensaje =
-          error instanceof Error && error.message
-            ? error.message
-            : 'No se pudo eliminar el envío.';
         agregarToast({
           tipo: 'error',
           titulo: 'Error al eliminar envío',
-          descripcion: mensaje,
+          descripcion: msgSeguro,
         });
-        throw new Error(mensaje);
+        throw new Error(msgSeguro);
       }
     },
     [userProfile, envios, envioSeleccionadoId, envioDestinoParaAnadirId, agregarToast]
+  );
+
+  // --- ENVÍOS: Eliminación masiva en lotes <= 450 (solo admin) ---
+  const eliminarEnviosMasivo = useCallback(
+    async (params: {
+      enviosSeleccionados: Envio[];
+      incluirEntregados: boolean;
+      descargarCopia: boolean;
+      onProgreso?: (progreso: ProgresoEliminacionEnvios) => void;
+      debeDetener?: () => boolean;
+    }): Promise<ResultadoEliminacionMasivaEnvios> => {
+      verificarPermisoAdminEliminacion(userProfile?.rol);
+
+      const resultado = await ejecutarEliminacionMasivaEnvios({
+        userProfile,
+        enviosSeleccionados: params.enviosSeleccionados,
+        pedidosMemoria: pedidos,
+        enviosMemoria: envios,
+        ticketsPorEnvioId,
+        entregasNacex,
+        incluirEntregados: params.incluirEntregados,
+        descargarCopia: params.descargarCopia,
+        onProgreso: params.onProgreso,
+        debeDetener: params.debeDetener,
+      });
+
+      const eliminadosSet = new Set(resultado.envioIdsEliminados);
+      if (envioSeleccionadoId !== null && eliminadosSet.has(envioSeleccionadoId)) {
+        setEnvioSeleccionadoId(null);
+      }
+      if (envioDestinoParaAnadirId !== null && eliminadosSet.has(envioDestinoParaAnadirId)) {
+        setEnvioDestinoParaAnadirId(null);
+      }
+
+      if (resultado.fallidos.length > 0 || resultado.detenido) {
+        const partesDesc: string[] = [];
+        if (resultado.omitidos > 0) partesDesc.push(`${resultado.omitidos} entregados omitidos`);
+        if (resultado.fallidos.length > 0) partesDesc.push(`${resultado.fallidos.length} con error`);
+        if (resultado.detenido) partesDesc.push('detenido por el usuario');
+
+        agregarToast({
+          tipo: 'aviso',
+          titulo:
+            resultado.eliminados === 1
+              ? 'Se ha eliminado 1 envío'
+              : `Se han eliminado ${resultado.eliminados} envíos`,
+          descripcion: partesDesc.join(' · ') || undefined,
+        });
+      } else if (resultado.eliminados > 0) {
+        agregarToast({
+          tipo: 'exito',
+          titulo:
+            resultado.eliminados === 1
+              ? 'Se ha eliminado 1 envío'
+              : `Se han eliminado ${resultado.eliminados} envíos`,
+          descripcion:
+            resultado.omitidos > 0
+              ? `${resultado.omitidos} entregados omitidos`
+              : undefined,
+        });
+      }
+
+      return resultado;
+    },
+    [
+      userProfile,
+      pedidos,
+      envios,
+      ticketsPorEnvioId,
+      entregasNacex,
+      envioSeleccionadoId,
+      envioDestinoParaAnadirId,
+      agregarToast,
+    ]
   );
 
   // --- PEDIDOS: Guardar con sincronización de envíos afectados ---
@@ -3241,6 +3667,8 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
           descripcion: `Referencia ${pedidoActualizado.referencia} · Estado: ${pedidoActualizado.estado}`,
         });
       } catch (error) {
+        const opPedido = realmenteNuevo ? OperationType.CREATE : OperationType.UPDATE;
+        const msgSeguro = registrarYFormatearErrorFirestore(error, opPedido, ruta);
         if (error instanceof Error && error.message.includes('estado Entregado')) {
           agregarToast({
             tipo: 'error',
@@ -3249,12 +3677,13 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
           });
           throw error;
         }
+        agregarToast({
+          tipo: 'error',
+          titulo: 'No se pudo guardar el pedido',
+          descripcion: msgSeguro,
+        });
         try {
-          handleFirestoreError(
-            error,
-            realmenteNuevo ? OperationType.CREATE : OperationType.UPDATE,
-            ruta
-          );
+          handleFirestoreError(error, opPedido, ruta);
         } catch (wrapped) {
           setErrorFatalFirestore(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
           throw wrapped;
@@ -3453,6 +3882,12 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
           titulo: `Pedido #${id} eliminado`,
         });
       } catch (error) {
+        const msgSeguro = registrarYFormatearErrorFirestore(error, OperationType.DELETE, ruta);
+        agregarToast({
+          tipo: 'error',
+          titulo: 'No se pudo eliminar el pedido',
+          descripcion: msgSeguro,
+        });
         try {
           handleFirestoreError(error, OperationType.DELETE, ruta);
         } catch (wrapped) {
@@ -3525,6 +3960,12 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
               : `${actualizables.length} pedido${actualizables.length === 1 ? '' : 's'} modificado${actualizables.length === 1 ? '' : 's'}`,
         });
       } catch (error) {
+        const msgSeguro = registrarYFormatearErrorFirestore(error, OperationType.UPDATE, 'pedidos');
+        agregarToast({
+          tipo: 'error',
+          titulo: 'No se pudieron actualizar los pedidos',
+          descripcion: msgSeguro,
+        });
         try {
           handleFirestoreError(error, OperationType.UPDATE, 'pedidos');
         } catch (wrapped) {
@@ -3996,15 +4437,17 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
         return resultado;
       } catch (error) {
+        const msgSeguro = registrarYFormatearErrorFirestore(
+          error,
+          OperationType.UPDATE,
+          `pedidos/${origenId}`
+        );
         const codigo =
           typeof error === 'object' && error !== null && 'code' in error
             ? String((error as { code: unknown }).code)
             : '';
 
-        let mensajeError =
-          error instanceof Error && error.message
-            ? error.message
-            : 'No se pudo completar el traslado de productos.';
+        let mensajeError = msgSeguro;
 
         if (codigo === 'permission-denied') {
           try {
@@ -4012,14 +4455,11 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
           } catch {
             // Log estructurado en consola
           }
-          mensajeError =
-            'No tienes permisos para modificar alguno de estos pedidos (verifica si alguno está en estado Entregado).';
+          mensajeError = `${msgSeguro} — verifica si alguno está en estado Entregado.`;
         } else if (codigo === 'unavailable' || codigo === 'deadline-exceeded') {
-          mensajeError =
-            'Error de conexión con Firestore durante el traslado. No se ha modificado ningún pedido.';
+          mensajeError = `${msgSeguro} — error de conexión con Firestore durante el traslado.`;
         } else if (codigo === 'aborted') {
-          mensajeError =
-            'Uno de los pedidos fue modificado simultáneamente. Inténtalo de nuevo.';
+          mensajeError = `${msgSeguro} — uno de los pedidos fue modificado simultáneamente.`;
         }
 
         agregarToast({
@@ -4083,6 +4523,12 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
           await batch.commit();
         }
       } catch (error) {
+        const msgSeguro = registrarYFormatearErrorFirestore(error, OperationType.WRITE, 'pedidos');
+        agregarToast({
+          tipo: 'error',
+          titulo: 'Error al importar pedidos',
+          descripcion: msgSeguro,
+        });
         try {
           handleFirestoreError(error, OperationType.WRITE, 'pedidos');
         } catch (wrapped) {
@@ -4093,7 +4539,7 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
       return { agregados, actualizados, omitidos };
     },
-    [pedidos, userProfile]
+    [pedidos, userProfile, agregarToast]
   );
 
   const vaciarTodosLosPedidos = useCallback(async () => {
@@ -4116,6 +4562,12 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
         descripcion: 'La colección de Firestore está vacía y lista para nuevos pedidos.',
       });
     } catch (error) {
+      const msgSeguro = registrarYFormatearErrorFirestore(error, OperationType.DELETE, 'pedidos');
+      agregarToast({
+        tipo: 'error',
+        titulo: 'Error al vaciar pedidos',
+        descripcion: msgSeguro,
+      });
       try {
         handleFirestoreError(error, OperationType.DELETE, 'pedidos');
       } catch (wrapped) {
@@ -4169,6 +4621,9 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
     quitarBultoDeEnvio,
     cambiarEstadoMasivoEnvios,
     eliminarEnvio,
+    eliminarEnviosMasivo,
+    registrosEliminacion,
+    cargandoRegistrosEliminacion,
     vista,
     setVista,
     pedidoSeleccionadoId,

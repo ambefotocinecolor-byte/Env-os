@@ -7,10 +7,11 @@ import {
   LineaTicketEnvio,
   ReglaRedondeoTicket,
   TIPOS_IGI_DEFECTO,
+  TicketEnvio,
 } from '../types/pedido';
 
 export const MAX_LINEAS_TICKET = 40;
-export const MAX_GRUPOS_IGI_TICKET = 6;
+export const MAX_GRUPOS_IGI_TICKET = 10;
 export const MAX_IMPRESIONES_TICKET = 50;
 export const MAX_LOGO_BYTES_DATA_URL = 120 * 1024;
 export const MAX_LOGO_ANCHO_PX = 576;
@@ -112,12 +113,25 @@ export function crearLineaTicketDesdeEntrada(entrada: EntradaLineaTicket): Linea
     manual: Boolean(entrada.manual),
   };
 
-  if (!linea.manual && typeof entrada.pedidoId === 'number' && entrada.pedidoId > 0) {
+  if (
+    !linea.manual &&
+    typeof entrada.pedidoId === 'number' &&
+    Number.isFinite(entrada.pedidoId) &&
+    Math.trunc(entrada.pedidoId) > 0
+  ) {
     linea.pedidoId = Math.trunc(entrada.pedidoId);
-    if (typeof entrada.numeroBultoPedido === 'number' && entrada.numeroBultoPedido >= 1) {
+    if (
+      typeof entrada.numeroBultoPedido === 'number' &&
+      Number.isFinite(entrada.numeroBultoPedido) &&
+      Math.trunc(entrada.numeroBultoPedido) >= 1
+    ) {
       linea.numeroBultoPedido = Math.trunc(entrada.numeroBultoPedido);
     }
-    if (typeof entrada.totalBultosPedido === 'number' && entrada.totalBultosPedido >= 1) {
+    if (
+      typeof entrada.totalBultosPedido === 'number' &&
+      Number.isFinite(entrada.totalBultosPedido) &&
+      Math.trunc(entrada.totalBultosPedido) >= 1
+    ) {
       linea.totalBultosPedido = Math.trunc(entrada.totalBultosPedido);
     }
   }
@@ -143,12 +157,25 @@ export function sanitizarLineaTicket(linea: LineaTicketEnvio): LineaTicketEnvio 
     manual,
   };
 
-  if (!manual && typeof linea.pedidoId === 'number' && linea.pedidoId > 0) {
+  if (
+    !manual &&
+    typeof linea.pedidoId === 'number' &&
+    Number.isFinite(linea.pedidoId) &&
+    Math.trunc(linea.pedidoId) > 0
+  ) {
     limpia.pedidoId = Math.trunc(linea.pedidoId);
-    if (typeof linea.numeroBultoPedido === 'number' && linea.numeroBultoPedido >= 1) {
+    if (
+      typeof linea.numeroBultoPedido === 'number' &&
+      Number.isFinite(linea.numeroBultoPedido) &&
+      Math.trunc(linea.numeroBultoPedido) >= 1
+    ) {
       limpia.numeroBultoPedido = Math.trunc(linea.numeroBultoPedido);
     }
-    if (typeof linea.totalBultosPedido === 'number' && linea.totalBultosPedido >= 1) {
+    if (
+      typeof linea.totalBultosPedido === 'number' &&
+      Number.isFinite(linea.totalBultosPedido) &&
+      Math.trunc(linea.totalBultosPedido) >= 1
+    ) {
       limpia.totalBultosPedido = Math.trunc(linea.totalBultosPedido);
     }
   }
@@ -447,6 +474,126 @@ export function serializarImpresionesTicket(impresiones: ImpresionTicket[]): Imp
     anchoPapel: imp.anchoPapel === 58 ? 58 : 80,
     copia: Boolean(imp.copia),
   }));
+}
+
+export const CAMPOS_CANONICOS_TICKET_ENVIO = [
+  'envioId',
+  'envioReferencia',
+  'numero',
+  'serie',
+  'anio',
+  'correlativo',
+  'fecha',
+  'lineas',
+  'formaPago',
+  'anchoPapel',
+  'preciosConIgi',
+  'reglaRedondeo',
+  'baseTotalCent',
+  'igiTotalCent',
+  'totalAntesRedondeoCent',
+  'redondeoCent',
+  'totalCent',
+  'desgloseIgi',
+  'atendidoPor',
+  'creadoPor',
+  'creadoEn',
+  'actualizadoEn',
+  'impresiones',
+] as const;
+
+export function ticketRequiereMigracionEsquema(raw: unknown): boolean {
+  if (!raw || typeof raw !== 'object') return true;
+  const keys = Object.keys(raw as Record<string, unknown>);
+  const canonSet = new Set<string>(CAMPOS_CANONICOS_TICKET_ENVIO);
+  for (const reqKey of CAMPOS_CANONICOS_TICKET_ENVIO) {
+    if (!keys.includes(reqKey)) return true;
+  }
+  for (const k of keys) {
+    if (!canonSet.has(k)) return true;
+  }
+  return false;
+}
+
+export function construirPayloadTicketEnvio(params: {
+  envioId: number;
+  envioReferencia: string;
+  numero: string;
+  serie: string;
+  anio: number;
+  correlativo: number;
+  fecha: unknown;
+  calc: ResultadoCalculoTicket;
+  formaPago: string;
+  anchoPapel: AnchoPapelTicket;
+  atendidoPor: string;
+  creadoPor: string;
+  creadoEn: unknown;
+  actualizadoEn: unknown;
+  impresiones?: ImpresionTicket[];
+}): TicketEnvio {
+  const envioIdEntero = Math.max(1, Math.trunc(Number(params.envioId) || 1));
+  const envioRefSegura =
+    String(params.envioReferencia || '').trim().slice(0, 32) || `ENV-${envioIdEntero}`;
+  const serieSegura = sanitizarSerieTicket(params.serie);
+  const anioSeguro = Math.max(2000, Math.min(2999, Math.trunc(Number(params.anio) || 2026)));
+  const correlativoSeguro = Math.max(1, Math.trunc(Number(params.correlativo) || 1));
+  const numeroSeguro =
+    String(params.numero || '').trim().slice(0, 40) ||
+    formatearNumeroTicket(anioSeguro, serieSegura, correlativoSeguro);
+  const atendidoSeguro = String(params.atendidoPor || '').trim().slice(0, 120) || 'Usuario';
+  const creadoPorSeguro = String(params.creadoPor || '').trim().slice(0, 128) || 'sistema';
+
+  return {
+    envioId: envioIdEntero,
+    envioReferencia: envioRefSegura,
+    numero: numeroSeguro,
+    serie: serieSegura,
+    anio: anioSeguro,
+    correlativo: correlativoSeguro,
+    fecha: params.fecha,
+    lineas: params.calc.lineas,
+    formaPago: String(params.formaPago || '').trim().slice(0, 60),
+    anchoPapel: params.anchoPapel === 58 ? 58 : 80,
+    preciosConIgi: Boolean(params.calc.preciosConIgi),
+    reglaRedondeo: normalizarReglaRedondeo(params.calc.reglaRedondeo),
+    baseTotalCent: Math.max(0, Math.trunc(params.calc.baseTotalCent)),
+    igiTotalCent: Math.max(0, Math.trunc(params.calc.igiTotalCent)),
+    totalAntesRedondeoCent: Math.max(0, Math.trunc(params.calc.totalAntesRedondeoCent)),
+    redondeoCent: Math.trunc(params.calc.redondeoCent),
+    totalCent: Math.max(0, Math.trunc(params.calc.totalCent)),
+    desgloseIgi: params.calc.desgloseIgi,
+    atendidoPor: atendidoSeguro,
+    creadoPor: creadoPorSeguro,
+    creadoEn: params.creadoEn,
+    actualizadoEn: params.actualizadoEn,
+    impresiones: Array.isArray(params.impresiones)
+      ? serializarImpresionesTicket(params.impresiones)
+      : [],
+  };
+}
+
+export function construirActualizacionTicketEnvio(params: {
+  calc: ResultadoCalculoTicket;
+  formaPago: string;
+  anchoPapel: AnchoPapelTicket;
+  actualizadoEn: unknown;
+}) {
+  const anchoLimpio: AnchoPapelTicket = params.anchoPapel === 58 ? 58 : 80;
+  return {
+    lineas: params.calc.lineas,
+    formaPago: String(params.formaPago || '').trim().slice(0, 60),
+    anchoPapel: anchoLimpio,
+    preciosConIgi: Boolean(params.calc.preciosConIgi),
+    reglaRedondeo: normalizarReglaRedondeo(params.calc.reglaRedondeo),
+    baseTotalCent: Math.max(0, Math.trunc(params.calc.baseTotalCent)),
+    igiTotalCent: Math.max(0, Math.trunc(params.calc.igiTotalCent)),
+    totalAntesRedondeoCent: Math.max(0, Math.trunc(params.calc.totalAntesRedondeoCent)),
+    redondeoCent: Math.trunc(params.calc.redondeoCent),
+    totalCent: Math.max(0, Math.trunc(params.calc.totalCent)),
+    desgloseIgi: params.calc.desgloseIgi,
+    actualizadoEn: params.actualizadoEn,
+  };
 }
 
 /**

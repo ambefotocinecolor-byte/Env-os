@@ -13,6 +13,7 @@ import {
   Edit3,
   FileDown,
   FileSpreadsheet,
+  History,
   Loader2,
   Package,
   Plus,
@@ -28,6 +29,7 @@ import {
 import { EstadoBadge } from '../components/EstadoBadge';
 import { EstadoVacio } from '../components/EstadoVacio';
 import { ModalConfirmacion } from '../components/ModalConfirmacion';
+import { ModalEliminarEnviosMasivo } from '../components/ModalEliminarEnviosMasivo';
 import { ModalEtiquetasBultos } from '../components/ModalEtiquetasBultos';
 import { ModalTicketEnvio } from '../components/ModalTicketEnvio';
 import { useAuth } from '../context/AuthContext';
@@ -127,6 +129,9 @@ export const EnviosView: React.FC = () => {
     quitarBultoDeEnvio,
     cambiarEstadoMasivoEnvios,
     eliminarEnvio,
+    eliminarEnviosMasivo,
+    registrosEliminacion,
+    cargandoRegistrosEliminacion,
     configTicket,
     ticketsPorEnvioId,
     guardarTicketEnvio,
@@ -135,6 +140,10 @@ export const EnviosView: React.FC = () => {
   } = usePedidos();
 
   const esAdmin = userProfile?.rol === 'admin';
+
+  // Pestaña activa en la sección Envíos (Historial solo visible para admin)
+  const [subVista, setSubVista] = useState<'listado' | 'historial'>('listado');
+  const [registroIdsExpandido, setRegistroIdsExpandido] = useState<Set<string>>(new Set());
 
   // Filtros de lista
   const [busqueda, setBusqueda] = useState('');
@@ -149,6 +158,8 @@ export const EnviosView: React.FC = () => {
   const [expandidos, setExpandidos] = useState<Set<number>>(new Set());
   const [estadoMasivo, setEstadoMasivo] = useState<EstadoEnvio>('Enviado');
   const [etiquetasEnvios, setEtiquetasEnvios] = useState<Envio[] | null>(null);
+  const [modalEliminarMasivoAbierto, setModalEliminarMasivoAbierto] = useState(false);
+  const [enviosParaEliminarModal, setEnviosParaEliminarModal] = useState<Envio[]>([]);
 
   // Estado de edición cuando hay un envío seleccionado
   const envioActual = useMemo(
@@ -206,6 +217,32 @@ export const EnviosView: React.FC = () => {
     setEditandoTicket(false);
     setModalTicketAbierto(false);
   }, [envioSeleccionadoId]);
+
+  useEffect(() => {
+    if (!esAdmin && subVista === 'historial') {
+      setSubVista('listado');
+    }
+  }, [esAdmin, subVista]);
+
+  // Limpiar selección cuando cambian filtros/búsqueda para evitar acciones sobre filas ocultas
+  useEffect(() => {
+    setSeleccionados(new Set());
+  }, [busqueda, filtroEstado, filtroPendienteNacexEnvios, fechaDesde, fechaHasta]);
+
+  // Depurar IDs eliminados de la selección activa
+  useEffect(() => {
+    setSeleccionados((prev) => {
+      if (prev.size === 0) return prev;
+      const existentes = new Set(envios.map((e) => e.id));
+      let cambio = false;
+      const next = new Set<number>();
+      prev.forEach((id) => {
+        if (existentes.has(id)) next.add(id);
+        else cambio = true;
+      });
+      return cambio ? next : prev;
+    });
+  }, [envios]);
 
   useEffect(() => {
     if (!envioActual) return;
@@ -369,8 +406,14 @@ export const EnviosView: React.FC = () => {
   const todosPaginaSeleccionados =
     enviosPagina.length > 0 && enviosPagina.every((e) => seleccionados.has(e.id));
 
+  const todosFiltradosSeleccionados =
+    enviosOrdenados.length > 0 && enviosOrdenados.every((e) => seleccionados.has(e.id));
+
   const toggleSeleccionarTodosPagina = () => {
     setSeleccionados((prev) => {
+      if (todosPaginaSeleccionados && todosFiltradosSeleccionados) {
+        return new Set();
+      }
       const next = new Set(prev);
       if (todosPaginaSeleccionados) {
         enviosPagina.forEach((e) => next.delete(e.id));
@@ -379,6 +422,22 @@ export const EnviosView: React.FC = () => {
       }
       return next;
     });
+  };
+
+  const seleccionarTodosDelFiltro = () => {
+    setSeleccionados(new Set(enviosOrdenados.map((e) => e.id)));
+  };
+
+  const borrarSeleccion = () => {
+    setSeleccionados(new Set());
+  };
+
+  const abrirModalEliminarMasivo = () => {
+    if (!esAdmin || seleccionados.size === 0) return;
+    const elegidos = enviosOrdenados.filter((e) => seleccionados.has(e.id));
+    if (elegidos.length === 0) return;
+    setEnviosParaEliminarModal(elegidos);
+    setModalEliminarMasivoAbierto(true);
   };
 
   const toggleSeleccion = (id: number) => {
@@ -1691,12 +1750,187 @@ export const EnviosView: React.FC = () => {
   }
 
   // =====================================================================
-  // VISTA PRINCIPAL: LISTADO DE ENVÍOS
+  // VISTA PRINCIPAL: LISTADO DE ENVÍOS / HISTORIAL DE ELIMINACIONES
   // =====================================================================
+  const mostrarHistorialAdmin = esAdmin && subVista === 'historial';
+
   return (
     <div className="space-y-4">
-      {/* KPIs clicables por estado + bultos totales */}
-      <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
+      {/* Pestañas superiores (Historial de eliminaciones solo visible para administrador) */}
+      {esAdmin && (
+        <div className="flex flex-wrap items-center gap-2 border-b border-slate-200 pb-3 dark:border-slate-800">
+          <button
+            type="button"
+            onClick={() => setSubVista('listado')}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-semibold transition-colors ${
+              !mostrarHistorialAdmin
+                ? 'bg-slate-900 text-white dark:bg-blue-600'
+                : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700'
+            }`}
+          >
+            <Truck className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>Listado de envíos</span>
+            <span className="ml-0.5 rounded bg-black/15 px-1.5 py-0.5 font-mono text-[11px] tabular-nums dark:bg-white/15">
+              {envios.length}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setSubVista('historial')}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-semibold transition-colors ${
+              mostrarHistorialAdmin
+                ? 'bg-slate-900 text-white dark:bg-blue-600'
+                : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700'
+            }`}
+          >
+            <History className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>Historial de eliminaciones</span>
+            <span className="ml-0.5 rounded bg-black/15 px-1.5 py-0.5 font-mono text-[11px] tabular-nums dark:bg-white/15">
+              {registrosEliminacion.length}
+            </span>
+          </button>
+        </div>
+      )}
+
+      {mostrarHistorialAdmin ? (
+        <div className="space-y-4">
+          <div className="rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
+            <h2 className="text-base font-bold text-slate-900 dark:text-slate-100">
+              Historial de eliminaciones de envíos
+            </h2>
+            <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+              Registro de auditoría inmutable con cada eliminación masiva ejecutada por un
+              administrador.
+            </p>
+          </div>
+
+          {cargandoRegistrosEliminacion ? (
+            <div className="flex items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white py-14 text-sm text-slate-500 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-400">
+              <Loader2 className="h-5 w-5 animate-spin" aria-hidden="true" />
+              <span>Cargando historial de eliminaciones...</span>
+            </div>
+          ) : registrosEliminacion.length === 0 ? (
+            <EstadoVacio
+              titulo="Todavía no hay eliminaciones registradas"
+              descripcion="Cuando un administrador ejecute una eliminación masiva de envíos, quedará registrada aquí con la fecha, usuario, cantidad e IDs eliminados."
+            />
+          ) : (
+            <div className="overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
+              <div className="overflow-x-auto">
+                <table className="min-w-full divide-y divide-slate-200 text-left text-xs dark:divide-slate-800">
+                  <thead className="bg-slate-50 font-semibold text-slate-600 dark:bg-slate-800/60 dark:text-slate-300">
+                    <tr>
+                      <th scope="col" className="px-4 py-3 whitespace-nowrap">
+                        Fecha
+                      </th>
+                      <th scope="col" className="px-4 py-3 whitespace-nowrap">
+                        Usuario
+                      </th>
+                      <th scope="col" className="px-4 py-3 text-right whitespace-nowrap">
+                        Eliminados
+                      </th>
+                      <th scope="col" className="px-4 py-3">
+                        IDs eliminados
+                      </th>
+                      <th scope="col" className="px-4 py-3 whitespace-nowrap">
+                        Entregados
+                      </th>
+                      <th scope="col" className="px-4 py-3 whitespace-nowrap">
+                        Copia Excel
+                      </th>
+                      <th scope="col" className="px-4 py-3 text-right whitespace-nowrap">
+                        Omitidos / Fallidos
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                    {registrosEliminacion.map((reg) => {
+                      const ids = reg.envioIds || [];
+                      const expandido = registroIdsExpandido.has(reg.id);
+                      const idsVisibles = expandido ? ids : ids.slice(0, 12);
+                      return (
+                        <tr
+                          key={reg.id}
+                          className="hover:bg-slate-50/70 dark:hover:bg-slate-800/30"
+                        >
+                          <td className="px-4 py-3 font-mono text-slate-700 tabular-nums whitespace-nowrap dark:text-slate-300">
+                            {reg.fecha ? formatearFechaHoraHistorial(reg.fecha) : '—'}
+                          </td>
+                          <td className="px-4 py-3 font-semibold text-slate-900 whitespace-nowrap dark:text-slate-100">
+                            {reg.usuario || 'Administrador'}
+                          </td>
+                          <td className="px-4 py-3 text-right font-mono text-sm font-bold text-red-700 tabular-nums whitespace-nowrap dark:text-red-400">
+                            {reg.cantidadEliminada}
+                          </td>
+                          <td className="max-w-md px-4 py-3 font-mono text-[11px] text-slate-700 dark:text-slate-300">
+                            {ids.length === 0 ? (
+                              <span className="text-slate-400">—</span>
+                            ) : (
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span>{idsVisibles.map((id) => `#${id}`).join(', ')}</span>
+                                {ids.length > 12 && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setRegistroIdsExpandido((prev) => {
+                                        const next = new Set(prev);
+                                        if (next.has(reg.id)) next.delete(reg.id);
+                                        else next.add(reg.id);
+                                        return next;
+                                      })
+                                    }
+                                    className="font-sans font-semibold text-blue-600 hover:underline dark:text-blue-400"
+                                  >
+                                    {expandido ? 'Ocultar' : `Ver todos (${ids.length})`}
+                                  </button>
+                                )}
+                              </div>
+                            )}
+                          </td>
+                          <td className="px-4 py-3 whitespace-nowrap">
+                            {reg.incluyeEntregados ? (
+                              <span className="rounded border border-orange-300 bg-orange-50 px-2 py-0.5 font-semibold text-orange-800 dark:border-orange-800 dark:bg-orange-950/50 dark:text-orange-300">
+                                Incluidos
+                              </span>
+                            ) : (
+                              <span className="text-slate-500 dark:text-slate-400">Excluidos</span>
+                            )}
+                          </td>
+                          <td className="px-4 py-3 whitespace-nowrap">
+                            {reg.copiaDescargada ? (
+                              <span className="rounded border border-emerald-200 bg-emerald-50 px-2 py-0.5 font-semibold text-emerald-700 dark:border-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-300">
+                                Descargada
+                              </span>
+                            ) : (
+                              <span className="text-slate-500 dark:text-slate-400">No</span>
+                            )}
+                          </td>
+                          <td className="px-4 py-3 text-right font-mono tabular-nums whitespace-nowrap text-slate-600 dark:text-slate-300">
+                            {reg.omitidos} /{' '}
+                            <span
+                              className={
+                                reg.fallidos > 0
+                                  ? 'font-bold text-red-600 dark:text-red-400'
+                                  : ''
+                              }
+                            >
+                              {reg.fallidos}
+                            </span>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+        </div>
+      ) : (
+        <>
+          {/* KPIs clicables por estado + bultos totales */}
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
         {ESTADOS_ENVIO.map((est) => {
           const activo = filtroEstado === est;
           const estilo = ESTILOS_KPI_ESTADO[est];
@@ -1956,14 +2190,66 @@ export const EnviosView: React.FC = () => {
               <Printer className="h-3.5 w-3.5" aria-hidden="true" />
               <span>Etiquetas</span>
             </button>
+            {esAdmin && (
+              <button
+                type="button"
+                onClick={abrirModalEliminarMasivo}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-red-600 px-3 py-1.5 text-xs font-semibold text-white whitespace-nowrap shrink-0 hover:bg-red-700"
+              >
+                <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>
+                  {todosFiltradosSeleccionados
+                    ? `Eliminar todos (${enviosOrdenados.length})`
+                    : `Eliminar seleccionados (${seleccionados.size})`}
+                </span>
+              </button>
+            )}
             <button
               type="button"
-              onClick={() => setSeleccionados(new Set())}
+              onClick={borrarSeleccion}
               className="rounded-lg px-2.5 py-1.5 text-xs font-medium text-blue-700 hover:bg-blue-100 dark:text-blue-300 dark:hover:bg-blue-900/50"
             >
               Deseleccionar
             </button>
           </div>
+        </div>
+      )}
+
+      {/* Banda de selección de página / filtro completo */}
+      {todosPaginaSeleccionados && enviosOrdenados.length > 0 && (
+        <div
+          role="status"
+          className="flex flex-wrap items-center justify-center gap-2 rounded-xl border border-slate-200 bg-slate-50 px-4 py-2.5 text-xs text-slate-700 dark:border-slate-700 dark:bg-slate-800/70 dark:text-slate-200"
+        >
+          {!todosFiltradosSeleccionados ? (
+            <>
+              <span>
+                Se han seleccionado los <strong className="tabular-nums">{enviosPagina.length}</strong>{' '}
+                envíos de esta página.
+              </span>
+              <button
+                type="button"
+                onClick={seleccionarTodosDelFiltro}
+                className="font-semibold text-blue-600 underline decoration-blue-400 underline-offset-2 hover:text-blue-800 dark:text-blue-400 dark:hover:text-blue-300"
+              >
+                Seleccionar los {enviosOrdenados.length} envíos que coinciden con el filtro actual
+              </button>
+            </>
+          ) : (
+            <>
+              <span>
+                Seleccionados los <strong className="tabular-nums">{enviosOrdenados.length}</strong>{' '}
+                envíos.
+              </span>
+              <button
+                type="button"
+                onClick={borrarSeleccion}
+                className="font-semibold text-blue-600 underline decoration-blue-400 underline-offset-2 hover:text-blue-800 dark:text-blue-400 dark:hover:text-blue-300"
+              >
+                Borrar selección
+              </button>
+            </>
+          )}
         </div>
       )}
 
@@ -2439,11 +2725,40 @@ export const EnviosView: React.FC = () => {
           </div>
         </div>
       )}
+        </>
+      )}
 
       <ModalEtiquetasBultos
         envios={etiquetasEnvios}
         onCerrar={() => setEtiquetasEnvios(null)}
       />
+
+      {esAdmin && (
+        <ModalEliminarEnviosMasivo
+          abierto={modalEliminarMasivoAbierto}
+          enviosSeleccionados={enviosParaEliminarModal}
+          todosEnvios={envios}
+          pedidos={pedidos}
+          ticketsPorEnvioId={ticketsPorEnvioId}
+          entregasNacex={entregasNacex}
+          onEjecutarEliminacion={eliminarEnviosMasivo}
+          onFinalizarResultado={(idsEliminados) => {
+            if (idsEliminados.length === 0) return;
+            const elimSet = new Set(idsEliminados);
+            setSeleccionados((prev) => {
+              const next = new Set<number>();
+              prev.forEach((id) => {
+                if (!elimSet.has(id)) next.add(id);
+              });
+              return next;
+            });
+          }}
+          onCerrar={() => {
+            setModalEliminarMasivoAbierto(false);
+            setEnviosParaEliminarModal([]);
+          }}
+        />
+      )}
     </div>
   );
 };

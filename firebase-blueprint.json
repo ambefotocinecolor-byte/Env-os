@@ -363,6 +363,10 @@
           "maxLength": 120,
           "description": "Nombre del administrador cuando registra la entrega en nombre de la persona."
         },
+        "envioEliminado": {
+          "type": "boolean",
+          "description": "Indica si el envío de origen fue eliminado manteniendo este comprobante como histórico."
+        },
         "creadoEn": {
           "type": "string",
           "format": "date-time",
@@ -444,15 +448,15 @@
         "textoPie"
       ]
     },
-    "ContadorTickets": {
-      "title": "ContadorTickets",
-      "description": "Contador correlativo anual por serie para numeración única e incremental de tickets de envío (p. ej. 2026-ENV).",
+    "ContadorTicketPeriodo": {
+      "title": "ContadorTicketPeriodo",
+      "description": "Contador correlativo por periodo anual/serie (ej. 2026-ENV) para numeración única de tickets de envío.",
       "type": "object",
       "properties": {
-        "ultimoPeriodo": { "type": "string", "pattern": "^20[0-9]{2}-[A-Z0-9_-]{1,16}$" },
+        "ultimoCorrelativo": { "type": "number", "description": "Último correlativo numérico emitido en este periodo (1 al crearse, +1 en cada incremento)." },
         "actualizadoEn": { "type": "string", "format": "date-time" }
       },
-      "required": ["ultimoPeriodo", "actualizadoEn"]
+      "required": ["ultimoCorrelativo", "actualizadoEn"]
     },
     "TicketEnvio": {
       "title": "TicketEnvio",
@@ -508,6 +512,33 @@
         "actualizadoEn",
         "impresiones"
       ]
+    },
+    "RegistroEliminacionEnvios": {
+      "title": "RegistroEliminacionEnvios",
+      "description": "Registro inmutable de auditoría para eliminaciones masivas de envíos ejecutadas por administradores.",
+      "type": "object",
+      "properties": {
+        "fecha": { "type": "string", "format": "date-time" },
+        "usuario": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "cantidadEliminada": { "type": "number" },
+        "envioIds": { "type": "array", "description": "Lista de IDs de envío eliminados (máx. 1000 por documento)." },
+        "incluyeEntregados": { "type": "boolean" },
+        "copiaDescargada": { "type": "boolean" },
+        "omitidos": { "type": "number" },
+        "fallidos": { "type": "number" }
+      },
+      "required": [
+        "fecha",
+        "usuario",
+        "uid",
+        "cantidadEliminada",
+        "envioIds",
+        "incluyeEntregados",
+        "copiaDescargada",
+        "omitidos",
+        "fallidos"
+      ]
     }
   },
   "firestore": {
@@ -529,11 +560,11 @@
       },
       "description": "Configuración global del diseño, impuestos y cabecera de tickets térmicos."
     },
-    "/config/contadorTickets": {
+    "/contadoresTickets/{periodoId}": {
       "schema": {
-        "$ref": "#/entities/ContadorTickets"
+        "$ref": "#/entities/ContadorTicketPeriodo"
       },
-      "description": "Contadores correlativos por año y serie para tickets de envío."
+      "description": "Contadores correlativos por periodo (ej. 2026-ENV) con esquema fijo para tickets de envío."
     },
     "/users/{userId}": {
       "schema": {
@@ -564,6 +595,12 @@
         "$ref": "#/entities/TicketEnvio"
       },
       "description": "Tickets de envío vinculados por envioId, accesibles exclusivamente a administradores y operadores."
+    },
+    "/registroEliminaciones/{registroId}": {
+      "schema": {
+        "$ref": "#/entities/RegistroEliminacionEnvios"
+      },
+      "description": "Registro inmutable de auditoría de eliminaciones masivas de envíos, accesible solo a administradores."
     }
   }
 }

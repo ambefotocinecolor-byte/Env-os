@@ -240,6 +240,7 @@ export interface EntregaNacex {
   entregadoANacexPor?: string;
   entregadoANacexUid?: string;
   registradoPor?: string;
+  envioEliminado?: boolean;
   creadoEn?: unknown;
   actualizadoEn?: unknown;
 }
@@ -401,6 +402,19 @@ export interface SolicitudTicketEnvio {
   formaPago: string;
   anchoPapel: AnchoPapelTicket;
   preciosConIgi: boolean;
+}
+
+export interface RegistroEliminacionEnvios {
+  id: string;
+  fecha: unknown;
+  usuario: string;
+  uid: string;
+  cantidadEliminada: number;
+  envioIds: number[];
+  incluyeEntregados: boolean;
+  copiaDescargada: boolean;
+  omitidos: number;
+  fallidos: number;
 }
 
 export interface ToastMensaje {

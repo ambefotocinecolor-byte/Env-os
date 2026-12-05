@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ChevronDown,
@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import { ModalConfirmacion } from './ModalConfirmacion';
 import { ModalTicketEnvio } from './ModalTicketEnvio';
+import { PanelDiagnosticoPermisos } from './PanelDiagnosticoPermisos';
 import { useAuth } from '../context/AuthContext';
 import {
   generarReferenciaEnvioAuto,
@@ -95,6 +96,13 @@ export const ModalGenerarEnvio: React.FC<ModalGenerarEnvioProps> = ({ abierto, o
   const [confirmandoEntregaDirecta, setConfirmandoEntregaDirecta] = useState(false);
   const [guardando, setGuardando] = useState(false);
   const [errorModal, setErrorModal] = useState('');
+  const errorAlertRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (errorModal && errorAlertRef.current) {
+      errorAlertRef.current.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }
+  }, [errorModal]);
 
   // Estado del Ticket de envío opcional
   const [ticketSeccionAbierta, setTicketSeccionAbierta] = useState(false);
@@ -1372,15 +1380,29 @@ export const ModalGenerarEnvio: React.FC<ModalGenerarEnvioProps> = ({ abierto, o
             </section>
 
             {errorModal && (
-              <div
-                role="alert"
-                className="flex items-start gap-2.5 rounded-xl border border-red-300 bg-red-50 p-3 text-xs text-red-800 dark:border-red-900 dark:bg-red-950/60 dark:text-red-200"
-              >
-                <AlertTriangle
-                  className="mt-0.5 h-4 w-4 shrink-0 text-red-600 dark:text-red-400"
-                  aria-hidden="true"
-                />
-                <span>{errorModal}</span>
+              <div ref={errorAlertRef} className="space-y-3">
+                <div
+                  role="alert"
+                  className="flex items-start gap-2.5 rounded-xl border border-red-300 bg-red-50 p-3 text-xs text-red-800 dark:border-red-900 dark:bg-red-950/60 dark:text-red-200"
+                >
+                  <AlertTriangle
+                    className="mt-0.5 h-4 w-4 shrink-0 text-red-600 dark:text-red-400"
+                    aria-hidden="true"
+                  />
+                  <span className="whitespace-pre-line font-mono text-[11px] leading-relaxed">
+                    {errorModal}
+                  </span>
+                </div>
+
+                {userProfile?.rol === 'admin' &&
+                  (errorModal.includes('permission') ||
+                    errorModal.includes('Firestore rechazó')) && (
+                    <PanelDiagnosticoPermisos
+                      userProfile={userProfile}
+                      compacto
+                      titulo="Diagnóstico de permisos (solo admin)"
+                    />
+                  )}
               </div>
             )}
           </div>
