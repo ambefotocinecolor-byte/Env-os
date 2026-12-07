@@ -729,7 +729,7 @@ export const ModalTicketEnvio: React.FC<ModalTicketEnvioProps> = ({
         {errorImpresion && (
           <div
             role="alert"
-            className="border-t border-red-200 bg-red-50 px-5 py-2.5 text-xs font-medium text-red-700 dark:border-red-900 dark:bg-red-950/50 dark:text-red-300"
+            className="max-h-40 overflow-y-auto whitespace-pre-line border-t border-red-200 bg-red-50 px-5 py-2.5 text-xs font-medium text-red-700 dark:border-red-900 dark:bg-red-950/50 dark:text-red-300"
           >
             {errorImpresion}
           </div>

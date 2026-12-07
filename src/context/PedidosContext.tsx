@@ -58,6 +58,7 @@ import {
   clavePeriodoTicket,
   construirActualizacionTicketEnvio,
   construirPayloadTicketEnvio,
+  convertirAFecha,
   formatearFechaHoraAndorra,
   formatearNumeroTicket,
   sanitizarConfigTicket,
@@ -70,7 +71,10 @@ import {
   ejecutarEliminacionMasivaEnvios,
   verificarPermisoAdminEliminacion,
 } from '../services/eliminarEnvios';
-import { diagnosticarFalloPermisosCreacionEnvio } from '../services/diagnosticoPermisos';
+import {
+  diagnosticarFalloPermisosCreacionEnvio,
+  diagnosticarFalloPermisosUpdateTicket,
+} from '../services/diagnosticoPermisos';
 import {
   AnchoPapelTicket,
   AvisoCalidad,
@@ -1533,7 +1537,8 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   const registrarImpresionTicket = useCallback(
     async (envioId: number, anchoPapel: AnchoPapelTicket): Promise<boolean> => {
-      if (!userProfile || userProfile.rol === 'nacex' || userProfile.rol === 'persona_envio') {
+      const uid = auth.currentUser?.uid || userProfile?.uid || '';
+      if (!uid || !userProfile || userProfile.rol === 'nacex' || userProfile.rol === 'persona_envio') {
         throw new Error('No tienes permisos para imprimir tickets.');
       }
       const nombreUsuario =
@@ -1551,7 +1556,17 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
             throw new Error('El ticket no existe todavía.');
           }
           const data = snap.data() as TicketEnvio;
-          const prevImpresiones = Array.isArray(data.impresiones) ? data.impresiones : [];
+          const rawImpresiones = Array.isArray(data.impresiones) ? data.impresiones : [];
+          const prevImpresiones = rawImpresiones.map((imp) => {
+            const fechaTs =
+              imp.fecha instanceof Timestamp
+                ? imp.fecha
+                : Timestamp.fromDate(convertirAFecha(imp.fecha) || new Date());
+            return {
+              ...imp,
+              fecha: fechaTs,
+            };
+          });
           const copia = prevImpresiones.length > 0;
           const nuevasImpresiones = serializarImpresionesTicket([
             ...prevImpresiones,
@@ -1574,18 +1589,33 @@ export const PedidosProvider: React.FC<{ children: React.ReactNode }> = ({ child
         return esCopiaRegistrada;
       } catch (error) {
         const msgSeguro = registrarYFormatearErrorFirestore(error, opActual, rutaTicket);
-        if (esErrorPermisosFirestore(error)) {
+        const esNoExiste =
+          error instanceof Error && error.message.includes('no existe todavía');
+        let detalleDiagnostico = '';
+        if (!esNoExiste && esErrorPermisosFirestore(error)) {
           try {
-            handleFirestoreError(error, opActual, rutaTicket);
-          } catch (wrapped) {
-            setErrorFatalFirestore(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
+            detalleDiagnostico = await diagnosticarFalloPermisosUpdateTicket({
+              userProfile,
+              uid,
+              envioId,
+            });
+          } catch {
+            // No bloquear la notificación del error original si falla el pre-chequeo
           }
         }
-        const msg =
-          error instanceof Error && error.message.includes('no existe todavía')
-            ? error.message
-            : msgSeguro;
-        throw new Error(msg);
+        const msgBase = esNoExiste ? (error as Error).message : msgSeguro;
+        const msgCompleto = detalleDiagnostico
+          ? `${msgBase}\n\n${detalleDiagnostico}`
+          : msgBase;
+        if (detalleDiagnostico) {
+          console.error('Diagnóstico permiso ticketsEnvio (update):', msgCompleto, {
+            envioId,
+            opActual,
+            code: extraerCodigoErrorFirestore(error) || null,
+            uid,
+          });
+        }
+        throw new Error(msgCompleto);
       }
     },
     [userProfile]

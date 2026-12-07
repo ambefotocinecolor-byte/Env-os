@@ -420,4 +420,15 @@ test('firestore.rules y UsuariosView unifican contadoresTickets y mantienen segu
     .slice(inicio + 'const FIRESTORE_RULES_TEXTO = `'.length, fin)
     .replace(/\\\\/g, '\\');
   assert.equal(textoEnVista.trim(), rules.trim());
+
+  const idxTickets = rules.indexOf('match /ticketsEnvio/{envioId}');
+  assert.ok(idxTickets >= 0);
+  const bloqueTickets = rules.slice(idxTickets, rules.indexOf('match /registroEliminaciones', idxTickets));
+  assert.ok(bloqueTickets.includes('hasOperadorOrAdminRole()'));
+  assert.equal(bloqueTickets.includes('isNacex()'), false);
+  assert.equal(bloqueTickets.includes('isPersonaEnvio()'), false);
+  assert.equal(bloqueTickets.includes('size() - 1'), false);
+  assert.equal(bloqueTickets.includes('imp.fecha == request.time'), false);
+  assert.ok(bloqueTickets.includes('incoming().actualizadoEn == request.time'));
+  assert.ok(rules.includes('data.totalCent == data.totalAntesRedondeoCent + data.redondeoCent'));
 });

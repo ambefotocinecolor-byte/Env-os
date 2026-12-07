@@ -57,7 +57,7 @@ service cloud.firestore {
     }
 
     function envioNoEntregado(envioId) {
-      return get(/databases/$(database)/documents/envios/$(envioId)) != null
+      return exists(/databases/$(database)/documents/envios/$(envioId))
         && get(/databases/$(database)/documents/envios/$(envioId)).data.estado != 'Entregado';
     }
 
@@ -427,7 +427,7 @@ service cloud.firestore {
         && imp.copia is bool;
     }
 
-    function isValidTicketEnvio(data) {
+    function isTicketEnvioCanonicoKeys(data) {
       return data.keys().hasAll([
           'envioId', 'envioReferencia', 'numero', 'serie', 'anio', 'correlativo',
           'fecha', 'lineas', 'formaPago', 'anchoPapel',
@@ -443,7 +443,11 @@ service cloud.firestore {
           'baseTotalCent', 'igiTotalCent', 'totalAntesRedondeoCent', 'redondeoCent',
           'totalCent', 'desgloseIgi',
           'atendidoPor', 'creadoPor', 'creadoEn', 'actualizadoEn', 'impresiones'
-        ])
+        ]);
+    }
+
+    function isValidTicketEnvio(data) {
+      return isTicketEnvioCanonicoKeys(data)
         && data.envioId is int && data.envioId > 0
         && data.envioReferencia is string && data.envioReferencia.size() >= 1 && data.envioReferencia.size() <= 32
         && data.numero is string && data.numero.size() >= 1 && data.numero.size() <= 40
@@ -453,7 +457,6 @@ service cloud.firestore {
         && data.fecha is timestamp
         && data.lineas is list && data.lineas.size() >= 1 && data.lineas.size() <= 40
         && isValidLineaTicket(data.lineas[0])
-        && (data.lineas.size() == 1 ? true : isValidLineaTicket(data.lineas[data.lineas.size() - 1]))
         && data.formaPago is string && data.formaPago.size() <= 60
         && data.anchoPapel is int && data.anchoPapel in [80, 58]
         && data.preciosConIgi is bool
@@ -466,16 +469,12 @@ service cloud.firestore {
         && data.totalCent == data.totalAntesRedondeoCent + data.redondeoCent
         && data.desgloseIgi is list && data.desgloseIgi.size() >= 1 && data.desgloseIgi.size() <= 10
         && isValidDesgloseIgiTicket(data.desgloseIgi[0])
-        && (data.desgloseIgi.size() == 1 ? true : isValidDesgloseIgiTicket(data.desgloseIgi[data.desgloseIgi.size() - 1]))
         && data.atendidoPor is string && data.atendidoPor.size() >= 1 && data.atendidoPor.size() <= 120
         && data.creadoPor is string && data.creadoPor.size() >= 1 && data.creadoPor.size() <= 128
         && data.creadoEn is timestamp
         && data.actualizadoEn is timestamp
         && data.impresiones is list && data.impresiones.size() <= 50
-        && (data.impresiones.size() == 0 ? true : (
-          isValidImpresionTicket(data.impresiones[0]) &&
-          (data.impresiones.size() == 1 ? true : isValidImpresionTicket(data.impresiones[data.impresiones.size() - 1]))
-        ));
+        && (data.impresiones.size() == 0 || isValidImpresionTicket(data.impresiones[0]));
     }
 
     // --- Validación de RegistroEliminacionEnvios (auditoría inmutable) ---
@@ -495,10 +494,7 @@ service cloud.firestore {
         && data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128
         && data.cantidadEliminada is int && data.cantidadEliminada >= 0
         && data.envioIds is list && data.envioIds.size() <= 1000
-        && (data.envioIds.size() == 0 ? true : (
-          data.envioIds[0] is int && data.envioIds[0] > 0
-          && (data.envioIds.size() == 1 ? true : (data.envioIds[data.envioIds.size() - 1] is int && data.envioIds[data.envioIds.size() - 1] > 0))
-        ))
+        && (data.envioIds.size() == 0 || (data.envioIds[0] is int && data.envioIds[0] > 0))
         && data.incluyeEntregados is bool
         && data.copiaDescargada is bool
         && data.omitidos is int && data.omitidos >= 0
@@ -814,102 +810,73 @@ service cloud.firestore {
 
       allow create: if isSignedIn()
         && isValidId(envioId)
-        && envioId.matches('^[1-9][0-9]{0,11}$')
         && hasOperadorOrAdminRole()
         && isValidTicketEnvio(incoming())
-        && /databases/$(database)/documents/ticketsEnvio/$(envioId) == /databases/$(database)/documents/ticketsEnvio/$(incoming().envioId)
         && incoming().creadoPor == request.auth.uid
         && incoming().creadoEn == request.time
-        && incoming().actualizadoEn == request.time;
-
-      allow create: if isSignedIn()
-        && isValidId(envioId)
-        && isAdmin()
-        && envioId.matches('^__diag_[a-zA-Z0-9_-]{1,64}$')
-        && isValidTicketEnvio(incoming())
-        && incoming().creadoPor == request.auth.uid
-        && incoming().creadoEn == request.time
-        && incoming().actualizadoEn == request.time;
+        && incoming().actualizadoEn == request.time
+        && (
+          (envioId.matches('^[1-9][0-9]{0,11}$') && string(incoming().envioId) == envioId)
+          || (isAdmin() && envioId.matches('^__diag_[a-zA-Z0-9_-]{1,64}$'))
+        );
 
       allow update: if isSignedIn()
         && isValidId(envioId)
         && hasOperadorOrAdminRole()
+        && incoming().actualizadoEn == request.time
         && incoming().envioId == existing().envioId
         && incoming().numero == existing().numero
-        && incoming().serie == existing().serie
-        && incoming().anio == existing().anio
-        && incoming().correlativo == existing().correlativo
-        && incoming().fecha == existing().fecha
-        && incoming().actualizadoEn == request.time
+        && (!('serie' in existing()) || incoming().serie == existing().serie)
+        && (!('anio' in existing()) || incoming().anio == existing().anio)
+        && (!('correlativo' in existing()) || incoming().correlativo == existing().correlativo)
+        && (!('fecha' in existing()) || incoming().fecha == existing().fecha)
+        && (!('creadoPor' in existing()) || incoming().creadoPor == existing().creadoPor)
+        && (!('creadoEn' in existing()) || incoming().creadoEn == existing().creadoEn)
         && (
           (
-            (!('creadoPor' in existing()) || incoming().creadoPor == existing().creadoPor)
-            && (!('creadoEn' in existing()) || incoming().creadoEn == existing().creadoEn)
-            && incoming().diff(existing()).affectedKeys().hasOnly(['impresiones', 'anchoPapel', 'actualizadoEn'])
+            incoming().diff(existing()).affectedKeys().hasOnly(['impresiones', 'anchoPapel', 'actualizadoEn'])
             && incoming().anchoPapel is int && incoming().anchoPapel in [80, 58]
             && incoming().impresiones is list
-            && (!('impresiones' in existing()) || !(existing().impresiones is list) || incoming().impresiones.size() >= existing().impresiones.size())
             && incoming().impresiones.size() <= 50
-            && (incoming().impresiones.size() == 0 ? true : isValidImpresionTicket(incoming().impresiones[incoming().impresiones.size() - 1]))
             && (
-              !existing().keys().hasAll([
-                'preciosConIgi', 'reglaRedondeo',
-                'baseTotalCent', 'igiTotalCent', 'totalAntesRedondeoCent', 'redondeoCent'
-              ])
-              || isValidTicketEnvio(incoming())
+              (
+                (!('impresiones' in existing()) || !(existing().impresiones is list) || existing().impresiones.size() == 0)
+                && incoming().impresiones.size() == 1
+              ) || (
+                'impresiones' in existing()
+                && existing().impresiones is list
+                && existing().impresiones.size() >= 1
+                && (
+                  (existing().impresiones.size() < 50 && incoming().impresiones.size() == existing().impresiones.size() + 1)
+                  || (existing().impresiones.size() == 50 && incoming().impresiones.size() == 50)
+                )
+                && incoming().impresiones[0].fecha == existing().impresiones[0].fecha
+                && incoming().impresiones[0].usuario == existing().impresiones[0].usuario
+                && incoming().impresiones[0].anchoPapel == existing().impresiones[0].anchoPapel
+                && incoming().impresiones[0].copia == existing().impresiones[0].copia
+              )
             )
-          ) ||
-          (
-            'creadoPor' in existing() && incoming().creadoPor == existing().creadoPor
-            && 'creadoEn' in existing() && incoming().creadoEn == existing().creadoEn
-            && isValidTicketEnvio(incoming())
-            && incoming().diff(existing()).affectedKeys().hasOnly([
-              'lineas', 'formaPago', 'anchoPapel',
-              'preciosConIgi', 'reglaRedondeo',
-              'baseTotalCent', 'igiTotalCent', 'totalAntesRedondeoCent', 'redondeoCent',
-              'totalCent', 'desgloseIgi', 'actualizadoEn'
-            ])
-            && (
-              isAdmin() || envioNoEntregado(envioId)
-            )
-          ) ||
-          (
-            (
-              !existing().keys().hasAll([
-                'envioReferencia', 'preciosConIgi', 'reglaRedondeo',
-                'baseTotalCent', 'igiTotalCent', 'totalAntesRedondeoCent', 'redondeoCent',
-                'atendidoPor', 'creadoPor', 'creadoEn', 'impresiones'
-              ]) ||
-              !existing().keys().hasOnly([
-                'envioId', 'envioReferencia', 'numero', 'serie', 'anio', 'correlativo',
-                'fecha', 'lineas', 'formaPago', 'anchoPapel',
-                'preciosConIgi', 'reglaRedondeo',
-                'baseTotalCent', 'igiTotalCent', 'totalAntesRedondeoCent', 'redondeoCent',
-                'totalCent', 'desgloseIgi',
-                'atendidoPor', 'creadoPor', 'creadoEn', 'actualizadoEn', 'impresiones'
-              ])
-            )
-            && isValidTicketEnvio(incoming())
-            && (!('creadoPor' in existing()) || incoming().creadoPor == existing().creadoPor)
-            && ('creadoPor' in existing() || incoming().creadoPor == request.auth.uid)
-            && (!('creadoEn' in existing()) || incoming().creadoEn == existing().creadoEn)
-            && (!('impresiones' in existing()) || !(existing().impresiones is list) || incoming().impresiones == existing().impresiones)
+            && isValidImpresionTicket(incoming().impresiones[0])
+            && (incoming().impresiones.size() < 2 || isValidImpresionTicket(incoming().impresiones[1]))
+          ) || (
+            isValidTicketEnvio(incoming())
+            && (!('envioReferencia' in existing()) || incoming().envioReferencia == existing().envioReferencia)
             && (!('atendidoPor' in existing()) || !(existing().atendidoPor is string) || existing().atendidoPor.size() == 0 || incoming().atendidoPor == existing().atendidoPor)
-            && incoming().diff(existing()).addedKeys().hasOnly([
-              'envioReferencia', 'lineas', 'formaPago', 'anchoPapel',
-              'preciosConIgi', 'reglaRedondeo',
-              'baseTotalCent', 'igiTotalCent', 'totalAntesRedondeoCent', 'redondeoCent',
-              'totalCent', 'desgloseIgi', 'atendidoPor', 'creadoPor', 'creadoEn', 'impresiones', 'actualizadoEn'
-            ])
-            && incoming().diff(existing()).changedKeys().hasOnly([
-              'envioReferencia', 'lineas', 'formaPago', 'anchoPapel',
-              'preciosConIgi', 'reglaRedondeo',
-              'baseTotalCent', 'igiTotalCent', 'totalAntesRedondeoCent', 'redondeoCent',
-              'totalCent', 'desgloseIgi', 'atendidoPor', 'creadoPor', 'creadoEn', 'impresiones', 'actualizadoEn'
-            ])
+            && ('creadoPor' in existing() || incoming().creadoPor == request.auth.uid)
             && (
-              isAdmin() || envioNoEntregado(envioId)
+              !('impresiones' in existing())
+              || !(existing().impresiones is list)
+              || (
+                incoming().impresiones.size() == existing().impresiones.size()
+                && (
+                  existing().impresiones.size() == 0 || (
+                    incoming().impresiones[0].fecha == existing().impresiones[0].fecha
+                    && incoming().impresiones[0].usuario == existing().impresiones[0].usuario
+                  )
+                )
+              )
             )
+            && (isAdmin() || envioNoEntregado(envioId))
           )
         );
 

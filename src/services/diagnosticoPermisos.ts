@@ -10,6 +10,7 @@ import {
 import { auth, db, extraerCodigoErrorFirestore } from '../firebase';
 import { UserProfile } from '../types/pedido';
 import {
+  CAMPOS_CANONICOS_TICKET_ENVIO,
   calcularDesgloseYTotalTicket,
   construirPayloadTicketEnvio,
   crearLineaTicketDesdeEntrada,
@@ -260,8 +261,9 @@ export async function ejecutarDiagnosticoPermisosAdmin(
       });
     }
 
-    // 4. Prueba aislada de creación en ticketsEnvio
+    // 4. Prueba aislada de creación (4a) e impresión/update (4b) en ticketsEnvio
     const ticketDiagRef = doc(db, 'ticketsEnvio', docIdTicket);
+    let ticketDiagCreado = false;
     try {
       const calcDiag = calcularDesgloseYTotalTicket(
         [
@@ -307,10 +309,11 @@ export async function ejecutarDiagnosticoPermisosAdmin(
       });
       await setDoc(ticketDiagRef, payloadTicket);
       refsParaLimpiar.push({ ruta: rutaTicket, ref: ticketDiagRef });
+      ticketDiagCreado = true;
       pasos.push({
-        id: 'ticketEnvio',
+        id: 'ticketEnvioCreate',
         orden: 4,
-        titulo: '4. Creación de ticket de envío',
+        titulo: '4a. Creación de ticket de envío',
         operacion: 'create',
         ruta: rutaTicket,
         ok: true,
@@ -319,15 +322,65 @@ export async function ejecutarDiagnosticoPermisosAdmin(
     } catch (err) {
       const info = describirErrorDiagnostico(err);
       pasos.push({
-        id: 'ticketEnvio',
+        id: 'ticketEnvioCreate',
         orden: 4,
-        titulo: '4. Creación de ticket de envío',
+        titulo: '4a. Creación de ticket de envío',
         operacion: 'create',
         ruta: rutaTicket,
         ok: false,
         codigoError: info.codigo,
         detalle: info.mensaje,
       });
+    }
+
+    if (ticketDiagCreado) {
+      try {
+        const primeraImp = {
+          fecha: ahoraTs,
+          usuario: 'DiagAdmin',
+          anchoPapel: 80,
+          copia: false,
+        };
+        await updateDoc(ticketDiagRef, {
+          impresiones: [primeraImp],
+          anchoPapel: 80,
+          actualizadoEn: serverTimestamp(),
+        });
+        await updateDoc(ticketDiagRef, {
+          impresiones: [
+            primeraImp,
+            {
+              fecha: Timestamp.now(),
+              usuario: 'DiagAdmin',
+              anchoPapel: 58,
+              copia: true,
+            },
+          ],
+          anchoPapel: 58,
+          actualizadoEn: serverTimestamp(),
+        });
+        pasos.push({
+          id: 'ticketEnvioUpdate',
+          orden: 4,
+          titulo: '4b. Impresión de ticket de envío',
+          operacion: 'update',
+          ruta: rutaTicket,
+          ok: true,
+          detalle: 'Permite registrar impresión original y reimpresión COPIA (update) en ticketsEnvio.',
+        });
+      } catch (err) {
+        const info = describirErrorDiagnostico(err);
+        pasos.push({
+          id: 'ticketEnvioUpdate',
+          orden: 4,
+          titulo: '4b. Impresión de ticket de envío',
+          operacion: 'update',
+          ruta: rutaTicket,
+          ok: false,
+          codigoError: info.codigo,
+          detalle: info.mensaje,
+        });
+      }
     }
 
     // 5. Prueba aislada de escritura/actualización en pedidos
@@ -631,6 +684,97 @@ export async function diagnosticarFalloPermisosCreacionEnvio(params: {
   await Promise.all(tareas);
 
   const secciones: string[] = ['Comprobación de documentos reales:', ...hallazgos];
+
+  if (userProfile && userProfile.rol === 'admin' && userProfile.activo === true) {
+    try {
+      const diag = await ejecutarDiagnosticoPermisosAdmin(userProfile);
+      secciones.push(
+        `Pruebas aisladas (__diag__) [${diag.todasOk ? '6/6 OK' : 'CON FALLOS'} | ${diag.limpiezaDetalle}]:`,
+        ...diag.pasos.map(
+          (p) =>
+            `- [${p.ok ? 'OK' : `FALLO ${p.codigoError || ''}`}] ${p.titulo} (${p.operacion} ${p.ruta})${p.ok ? '' : `: ${p.detalle}`}`
+        )
+      );
+    } catch (diagErr) {
+      const info = describirErrorDiagnostico(diagErr);
+      secciones.push(`Pruebas aisladas (__diag__): no se pudieron ejecutar (${info.codigo}).`);
+    }
+  }
+
+  return secciones.join('\n');
+}
+
+/**
+ * Inspecciona (solo lectura) el documento ticketsEnvio/{envioId} y la sesión activa
+ * cuando falla update de impresión, sin exponer PII ni importes.
+ */
+export async function diagnosticarFalloPermisosUpdateTicket(params: {
+  userProfile: UserProfile | null | undefined;
+  uid: string;
+  envioId: number;
+}): Promise<string> {
+  const { userProfile, uid, envioId } = params;
+  const hallazgos: string[] = [];
+
+  try {
+    const userSnap = await getDoc(doc(db, 'users', uid));
+    if (!userSnap.exists()) {
+      hallazgos.push(`- users/${uid}: NO existe en Firestore`);
+    } else {
+      const ud = userSnap.data() as Record<string, unknown>;
+      hallazgos.push(`- users/${uid}: rol=${String(ud.rol)}, activo=${String(ud.activo)}`);
+    }
+  } catch (err) {
+    const info = describirErrorDiagnostico(err);
+    hallazgos.push(`- users/${uid}: error al leer [${info.codigo}]`);
+  }
+
+  try {
+    const ticketSnap = await getDoc(doc(db, 'ticketsEnvio', String(envioId)));
+    if (!ticketSnap.exists()) {
+      hallazgos.push(`- ticketsEnvio/${envioId}: NO existe en Firestore`);
+    } else {
+      const td = ticketSnap.data() as Record<string, unknown>;
+      const keys = Object.keys(td);
+      const canonSet = new Set<string>(CAMPOS_CANONICOS_TICKET_ENVIO);
+      const faltantes = CAMPOS_CANONICOS_TICKET_ENVIO.filter((k) => !keys.includes(k));
+      const extras = keys.filter((k) => !canonSet.has(k));
+      const imp = Array.isArray(td.impresiones) ? td.impresiones : null;
+      const impFechasOk = imp
+        ? imp.every(
+            (item) =>
+              typeof item === 'object' &&
+              item !== null &&
+              esTimestampRealClient((item as Record<string, unknown>).fecha)
+          )
+        : false;
+      const totalEq =
+        Number(td.totalCent) === Number(td.totalAntesRedondeoCent) + Number(td.redondeoCent);
+      const lineasLen = Array.isArray(td.lineas) ? td.lineas.length : -1;
+      const desgloseLen = Array.isArray(td.desgloseIgi) ? td.desgloseIgi.length : -1;
+      hallazgos.push(
+        `- ticketsEnvio/${envioId}: existe=true, canonico=${faltantes.length === 0 && extras.length === 0}, faltantes=[${faltantes.join(',')}], extras=[${extras.join(',')}], envioId=${String(td.envioId)} (${typeof td.envioId}), serie=${String(td.serie)}, anio=${String(td.anio)}, corr=${String(td.correlativo)}, fechaTs=${esTimestampRealClient(td.fecha)}, creadoEnTs=${esTimestampRealClient(td.creadoEn)}, actualizadoEnTs=${esTimestampRealClient(td.actualizadoEn)}, creadoPorOk=${typeof td.creadoPor === 'string' && td.creadoPor.length > 0}, lineas=${lineasLen}, desglose=${desgloseLen}, totalEq=${totalEq}, ancho=${String(td.anchoPapel)} (${typeof td.anchoPapel}), impresiones=${imp ? imp.length : typeof td.impresiones}, impFechasTs=${impFechasOk}`
+      );
+    }
+  } catch (err) {
+    const info = describirErrorDiagnostico(err);
+    hallazgos.push(`- ticketsEnvio/${envioId}: error al leer [${info.codigo}]`);
+  }
+
+  try {
+    const envioSnap = await getDoc(doc(db, 'envios', String(envioId)));
+    if (!envioSnap.exists()) {
+      hallazgos.push(`- envios/${envioId}: no existe`);
+    } else {
+      const ed = envioSnap.data() as Record<string, unknown>;
+      hallazgos.push(`- envios/${envioId}: estado=${String(ed.estado)}`);
+    }
+  } catch (err) {
+    const info = describirErrorDiagnostico(err);
+    hallazgos.push(`- envios/${envioId}: error al leer [${info.codigo}]`);
+  }
+
+  const secciones: string[] = ['Diagnóstico de actualización de ticket:', ...hallazgos];
 
   if (userProfile && userProfile.rol === 'admin' && userProfile.activo === true) {
     try {
